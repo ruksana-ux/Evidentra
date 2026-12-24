@@ -1,0 +1,67 @@
+# Evidentra
+
+Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
+
+## What this starter includes
+- FastAPI API for creating research jobs, approving plans, and streaming job events over SSE.
+- LangGraph workflow with a human approval interrupt.
+- Planner, web researcher, PDF researcher, verifier, critic, and synthesizer nodes.
+- Tavily web search integration and PDF text extraction.
+- Claim-level evidence status model: SUPPORTED, CONFLICTING, UNVERIFIED.
+- Next.js dashboard with plan approval and live event timeline.
+- PostgreSQL schema with pgvector extension and Docker Compose for local infrastructure.
+
+## Important maturity note
+This is a development starter, not a certified production due-diligence product. The included event broker and local job registry are process-local to make the first run easy. Before multi-instance production, replace them with Redis Streams/PubSub or a durable event table, add authentication/tenant isolation, durable upload storage, rate limits, observability, migrations, and security review. Never treat an LLM's status label as legal or financial assurance.
+
+## Requirements
+- Python 3.12+
+- Node.js 20.9+
+- Docker Desktop (optional for local PostgreSQL/Redis)
+- API key for an LLM provider and Tavily for live web search
+
+## Backend
+```bash
+cd backend
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS/Linux:
+source .venv/bin/activate
+pip install -r requirements.txt
+copy .env.example .env   # Windows
+# cp .env.example .env   # macOS/Linux
+uvicorn app.main:app --reload --port 8000
+```
+Open http://localhost:8000/docs
+
+The graph has a deterministic demo mode when `LLM_PROVIDER=demo`; this allows you to test the workflow without API keys. Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` to enable LLM synthesis. Set `TAVILY_API_KEY` for live web research.
+
+## Frontend
+```bash
+cd frontend
+npm install
+# copy .env.example to .env.local
+npm run dev
+```
+Open http://localhost:3000
+
+## Local infrastructure
+```bash
+docker compose -f infrastructure/docker-compose.yml up -d
+```
+Then configure `DATABASE_URL` and `REDIS_URL` in backend/.env. The starter currently uses the in-process graph checkpointer for the simplest first run; see `docs/PRODUCTION_HARDENING.md` before deploying. Add a compatible LangGraph Postgres checkpointer and run migrations before enabling durable pause/resume in production.
+
+## Main workflow
+1. Create a research request.
+2. Planner creates sub-questions and the graph pauses at `interrupt()`.
+3. User edits/approves the plan.
+4. Resume the graph with the same `thread_id`.
+5. Research nodes collect sources; verifier labels claims; critic checks gaps; synthesizer writes the report.
+6. Browser receives progress via SSE.
+
+## Evidence policy
+- SUPPORTED: at least one cited source directly supports the claim.
+- CONFLICTING: retrieved sources materially disagree.
+- UNVERIFIED: available evidence does not establish the claim.
+These labels are triage signals. They do not replace expert review. The demo verifier is intentionally conservative and should be replaced with stronger entailment checks and human QA before high-stakes use.
