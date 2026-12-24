@@ -19,6 +19,7 @@ app.add_middleware(
 JOBS: dict[str, dict] = {}
 DOCUMENT_STORE: dict[str, list[dict]] = {}
 EVENTS: dict[str, list[dict]] = {}
+EVENT_OFFSETS: dict[str, int] = {}
 QUEUES: dict[str, asyncio.Queue] = {}
 
 def publish(job_id: str, event: dict):
@@ -35,8 +36,11 @@ async def run_graph(job_id: str, initial=None, command=None):
             result = await graph.ainvoke(command, config=config)
         else:
             result = await graph.ainvoke(initial, config=config)
-        for event in result.get("events", []):
+        all_events = result.get("events", [])
+        offset = EVENT_OFFSETS.get(job_id, 0)
+        for event in all_events[offset:]:
             publish(job_id, event)
+        EVENT_OFFSETS[job_id] = len(all_events)
         snapshot = await graph.aget_state(config)
         if snapshot and snapshot.next:
             job["status"] = "awaiting_approval"
@@ -60,6 +64,7 @@ async def create_research(payload: ResearchCreate):
     job_id = str(uuid4())
     JOBS[job_id] = {"id":job_id,"question":payload.question,"scope":payload.scope,"status":"planning","report":None,"claims":[]}
     EVENTS[job_id] = []
+    EVENT_OFFSETS[job_id] = 0
     QUEUES[job_id] = asyncio.Queue()
     initial = {"research_id":job_id,"question":payload.question,"scope":payload.scope,"document_ids":payload.document_ids}
     asyncio.create_task(run_graph(job_id, initial=initial))

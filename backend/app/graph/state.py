@@ -1,9 +1,11 @@
-from typing import TypedDict, NotRequired, Any
+from typing import Annotated, Any, NotRequired, TypedDict
+import operator
 
 class ResearchState(TypedDict):
     research_id: str
     question: str
     scope: str
+    document_ids: NotRequired[list[str]]
     plan: NotRequired[list[str]]
     constraints: NotRequired[list[str]]
     approved: NotRequired[bool]
@@ -12,4 +14,4 @@ class ResearchState(TypedDict):
     claims: NotRequired[list[dict[str, Any]]]
     critique: NotRequired[str]
     report: NotRequired[str]
-    events: NotRequired[list[dict[str, Any]]]
+    events: NotRequired[Annotated[list[dict[str, Any]], operator.add]]

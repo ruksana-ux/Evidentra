@@ -1,5 +1,8 @@
 # Evidentra
 
+![CI](https://github.com)
+![License](https://shields.io)
+
 Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 
 ## What this starter includes
@@ -14,6 +17,43 @@ Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 ## Important maturity note
 This is a development starter, not a certified production due-diligence product. The included event broker and local job registry are process-local to make the first run easy. Before multi-instance production, replace them with Redis Streams/PubSub or a durable event table, add authentication/tenant isolation, durable upload storage, rate limits, observability, migrations, and security review. Never treat an LLM's status label as legal or financial assurance.
 
+## System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client["Frontend"]
+        FE["Next.js 16 Frontend<br/>(Plan Approval Editor & Live SSE Timeline)"]
+    end
+
+    subgraph API["API & Event Broker"]
+        FA["FastAPI API & SSE Event Broker"]
+    end
+
+    subgraph Graph["LangGraph Stateful Orchestrator"]
+        PL["Planner"] --> INT["interrupt() Human Approval"]
+        INT --> WR["Web Researcher"]
+        INT --> PR["PDF Researcher"]
+        WR --> VER["Verifier<br/>[SUPPORTED / CONFLICTING / UNVERIFIED]"]
+        PR --> VER
+        VER --> CR["Critic"]
+        CR --> SYN["Synthesizer"]
+    end
+
+    subgraph Storage["Storage & Retrieval Layer"]
+        PG["PostgreSQL + pgvector"]
+        CP["Checkpointer"]
+        PDF["PyMuPDF Service"]
+        TAV["Tavily Search Service"]
+    end
+
+    FE <-->|"REST + SSE Events"| FA
+    FA <-->|"Invoke / Resume (thread_id)"| Graph
+    Graph <--> CP
+    FA <--> PG
+    PR <--> PDF
+    WR <--> TAV
+```
+
 ## Requirements
 - Python 3.12+
 - Node.js 20.9+
@@ -25,7 +65,7 @@ This is a development starter, not a certified production due-diligence product.
 cd backend
 python -m venv .venv
 # Windows PowerShell:
-.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 # macOS/Linux:
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -34,6 +74,12 @@ copy .env.example .env   # Windows
 uvicorn app.main:app --reload --port 8000
 ```
 Open http://localhost:8000/docs
+
+Run the offline backend test suite:
+```bash
+cd backend
+pytest
+```
 
 The graph has a deterministic demo mode when `LLM_PROVIDER=demo`; this allows you to test the workflow without API keys. Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` to enable LLM synthesis. Set `TAVILY_API_KEY` for live web research.
 
