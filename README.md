@@ -1,7 +1,7 @@
 # Evidentra
 
-![CI](https://github.com)
-![License](https://shields.io)
+[![CI](https://github.com)](https://github.com)
+[![License](https://shields.io)](https://opensource.org)
 
 Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 
