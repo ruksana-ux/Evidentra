@@ -1,8 +1,8 @@
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/c093f4c1-70e0-4656-8e78-4ff6106a9560" /># Evidentra
+# Evidentra
 
 [![CI](https://github.com)](https://github.com)
 [![License](https://shields.io)](https://opensource.org)
-[![DOI](https://zenodo.org/badge/github/1510009172.svg)](https://doi.org/10.5281/zenodo.25708745)
+[![DOI](https://zenodo.org)](https://doi.org)
 
 Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 
