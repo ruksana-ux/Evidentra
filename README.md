@@ -1,8 +1,8 @@
 # Evidentra
 
-[![CI](https://github.com)](https://github.com)
-[![License](https://shields.io)](https://opensource.org)
-[![DOI](https://zenodo.org)](https://doi.org)
+[![CI](https://github.com/ruksana-ux/Evidentra/actions/workflows/ci.yml/badge.svg)](https://github.com/ruksana-ux/Evidentra/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![DOI](https://zenodo.org/badge/github/1510009172.svg)](https://doi.org/10.5281/zenodo.25708745)
 
 Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 
