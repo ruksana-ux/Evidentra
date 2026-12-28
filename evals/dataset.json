@@ -1,0 +1,480 @@
+[
+  {
+    "id": "SUP-01",
+    "expected_status": "SUPPORTED",
+    "claim": "Bidders must have minimum annual turnover of INR 5 crore for eligibility.",
+    "evidence": [
+      {
+        "source_id": "pdf-rfp-p4-c0",
+        "title": "rfp_2026.pdf",
+        "page_number": 4,
+        "citation": "[rfp_2026.pdf · Page 4]",
+        "excerpt": "Eligibility criteria: Bidders must have minimum annual turnover of INR 5 crore in each of the last three financial years.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-02",
+    "expected_status": "SUPPORTED",
+    "claim": "Earnest Money Deposit (EMD) is INR 2,00,000 payable online.",
+    "evidence": [
+      {
+        "source_id": "pdf-tender-p7-c1",
+        "title": "tender_notice.pdf",
+        "page_number": 7,
+        "citation": "[tender_notice.pdf · Page 7]",
+        "excerpt": "Clause 6.2: Earnest Money Deposit (EMD) is INR 2,00,000 payable online via the procurement portal.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-03",
+    "expected_status": "SUPPORTED",
+    "claim": "ISO 9001 quality management certification is mandatory for technical qualification.",
+    "evidence": [
+      {
+        "source_id": "pdf-tech-p2-c0",
+        "title": "technical_specs.pdf",
+        "page_number": 2,
+        "citation": "[technical_specs.pdf · Page 2]",
+        "excerpt": "Technical qualification requires valid ISO 9001 quality management certification as a mandatory condition.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-04",
+    "expected_status": "SUPPORTED",
+    "claim": "Performance security equals 5 percent of the total contract value.",
+    "evidence": [
+      {
+        "source_id": "pdf-gcc-p12-c0",
+        "title": "general_conditions.pdf",
+        "page_number": 12,
+        "citation": "[general_conditions.pdf · Page 12]",
+        "excerpt": "Within 14 days of award, the successful bidder shall furnish performance security equal to 5 percent of the total contract value.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-05",
+    "expected_status": "SUPPORTED",
+    "claim": "Liquidated damages are capped at 10 percent of the contract price.",
+    "evidence": [
+      {
+        "source_id": "pdf-gcc-p19-c2",
+        "title": "general_conditions.pdf",
+        "page_number": 19,
+        "citation": "[general_conditions.pdf · Page 19]",
+        "excerpt": "Delay penalties apply at 0.5 percent per week, and total liquidated damages are capped at 10 percent of the contract price.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-06",
+    "expected_status": "SUPPORTED",
+    "claim": "Disputes shall be resolved by arbitration seated in New Delhi.",
+    "evidence": [
+      {
+        "source_id": "pdf-contract-p24-c0",
+        "title": "draft_agreement.pdf",
+        "page_number": 24,
+        "citation": "[draft_agreement.pdf · Page 24]",
+        "excerpt": "All contractual disputes shall be resolved by binding arbitration seated in New Delhi under the Arbitration Act.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-07",
+    "expected_status": "SUPPORTED",
+    "claim": "Bid validity period is 120 days from the date of technical bid opening.",
+    "evidence": [
+      {
+        "source_id": "web-portal-1",
+        "title": "Official e-Procurement Summary",
+        "url": "https://eprocure.example.gov/tender/402",
+        "excerpt": "The bid validity period is 120 days from the date of technical bid opening.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "SUP-08",
+    "expected_status": "SUPPORTED",
+    "claim": "Joint ventures of up to 3 partner firms are permitted to bid.",
+    "evidence": [
+      {
+        "source_id": "pdf-itb-p5-c1",
+        "title": "instructions_to_bidders.pdf",
+        "page_number": 5,
+        "citation": "[instructions_to_bidders.pdf · Page 5]",
+        "excerpt": "Consortiums and joint ventures of up to 3 partner firms are permitted to bid, subject to joint liability.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-09",
+    "expected_status": "SUPPORTED",
+    "claim": "Warranty coverage must extend for 24 months after final acceptance.",
+    "evidence": [
+      {
+        "source_id": "pdf-sla-p9-c0",
+        "title": "sla_annexure.pdf",
+        "page_number": 9,
+        "citation": "[sla_annexure.pdf · Page 9]",
+        "excerpt": "Comprehensive warranty coverage must extend for 24 months after final acceptance testing.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "SUP-10",
+    "expected_status": "SUPPORTED",
+    "claim": "Invoices will be settled within 30 days of milestone sign-off.",
+    "evidence": [
+      {
+        "source_id": "web-finance-1",
+        "title": "Payment Terms Notice",
+        "url": "https://eprocure.example.gov/payment-terms",
+        "excerpt": "Approved vendor invoices will be settled within 30 days of milestone sign-off by the nodal officer.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-01",
+    "expected_status": "CONFLICTING",
+    "claim": "Bid submission deadline is 15 April 2026.",
+    "evidence": [
+      {
+        "source_id": "pdf-nit-p1-c0",
+        "title": "nit_original.pdf",
+        "page_number": 1,
+        "citation": "[nit_original.pdf · Page 1]",
+        "excerpt": "Bid submission deadline is 15 April 2026 at 17:00 IST.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-corr-1",
+        "title": "Corrigendum II",
+        "url": "https://eprocure.example.gov/corrigendum-2",
+        "excerpt": "Bid submission deadline is extended to 30 April 2026 at 17:00 IST.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-02",
+    "expected_status": "CONFLICTING",
+    "claim": "Minimum prior experience required is 5 years.",
+    "evidence": [
+      {
+        "source_id": "pdf-rfp-p3-c0",
+        "title": "rfp_main.pdf",
+        "page_number": 3,
+        "citation": "[rfp_main.pdf · Page 3]",
+        "excerpt": "Minimum prior experience required is 5 years in public sector IT delivery.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-clarif-2",
+        "title": "Pre-Bid Clarification",
+        "url": "https://eprocure.example.gov/prebid-qa",
+        "excerpt": "Minimum prior experience required is revised to 3 years in public sector IT delivery.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-03",
+    "expected_status": "CONFLICTING",
+    "claim": "Performance bank guarantee is 5 percent of contract value.",
+    "evidence": [
+      {
+        "source_id": "pdf-gcc-p8-c0",
+        "title": "contract_terms.pdf",
+        "page_number": 8,
+        "citation": "[contract_terms.pdf · Page 8]",
+        "excerpt": "Performance bank guarantee is 5 percent of contract value.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-circular-3",
+        "title": "Ministry Circular",
+        "url": "https://finance.example.gov/circular-pbg",
+        "excerpt": "Performance bank guarantee is 10 percent of contract value for infrastructure works.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-04",
+    "expected_status": "CONFLICTING",
+    "claim": "Subcontracting is permitted with prior written approval.",
+    "evidence": [
+      {
+        "source_id": "pdf-rfp-p14-c0",
+        "title": "rfp_main.pdf",
+        "page_number": 14,
+        "citation": "[rfp_main.pdf · Page 14]",
+        "excerpt": "Subcontracting is permitted with prior written approval of the procuring entity.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-faq-4",
+        "title": "Tender Policy Addendum",
+        "url": "https://eprocure.example.gov/addendum-subcontract",
+        "excerpt": "Subcontracting is not permitted for core deliverables under this contract.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-05",
+    "expected_status": "CONFLICTING",
+    "claim": "Pre-bid conference attendance is mandatory for all bidders.",
+    "evidence": [
+      {
+        "source_id": "pdf-itb-p2-c1",
+        "title": "itb.pdf",
+        "page_number": 2,
+        "citation": "[itb.pdf · Page 2]",
+        "excerpt": "Pre-bid conference attendance is mandatory for all bidders submitting proposals.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-note-5",
+        "title": "Portal FAQ",
+        "url": "https://eprocure.example.gov/faq-prebid",
+        "excerpt": "Pre-bid conference attendance is not mandatory for bidders.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-06",
+    "expected_status": "CONFLICTING",
+    "claim": "Tender processing fee is INR 10,000.",
+    "evidence": [
+      {
+        "source_id": "pdf-fee-p1-c0",
+        "title": "fee_schedule.pdf",
+        "page_number": 1,
+        "citation": "[fee_schedule.pdf · Page 1]",
+        "excerpt": "Non-refundable tender processing fee is INR 10,000.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-fee-6",
+        "title": "Updated Fee Notice",
+        "url": "https://eprocure.example.gov/fee-update",
+        "excerpt": "Non-refundable tender processing fee is INR 25,000.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-07",
+    "expected_status": "CONFLICTING",
+    "claim": "Project delivery timeline is 180 days from contract signing.",
+    "evidence": [
+      {
+        "source_id": "pdf-sow-p6-c0",
+        "title": "scope_of_work.pdf",
+        "page_number": 6,
+        "citation": "[scope_of_work.pdf · Page 6]",
+        "excerpt": "Project delivery timeline is 180 days from contract signing.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-corr-7",
+        "title": "Schedule Corrigendum",
+        "url": "https://eprocure.example.gov/schedule-corr",
+        "excerpt": "Project delivery timeline is 270 days from contract signing.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-08",
+    "expected_status": "CONFLICTING",
+    "claim": "MSME bidders are exempt from earnest money deposit.",
+    "evidence": [
+      {
+        "source_id": "pdf-emd-p4-c0",
+        "title": "emd_rules.pdf",
+        "page_number": 4,
+        "citation": "[emd_rules.pdf · Page 4]",
+        "excerpt": "Registered MSME bidders are exempt from earnest money deposit requirements.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-emd-8",
+        "title": "Special Conditions Notice",
+        "url": "https://eprocure.example.gov/special-emd",
+        "excerpt": "All bidders including MSME bidders must submit earnest money deposit without exemption.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-09",
+    "expected_status": "CONFLICTING",
+    "claim": "Minimum net worth required is INR 2 crore.",
+    "evidence": [
+      {
+        "source_id": "pdf-fin-p5-c0",
+        "title": "financial_criteria.pdf",
+        "page_number": 5,
+        "citation": "[financial_criteria.pdf · Page 5]",
+        "excerpt": "Minimum net worth required is INR 2 crore as certified by a statutory auditor.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-fin-9",
+        "title": "Financial Corrigendum",
+        "url": "https://eprocure.example.gov/fin-corr",
+        "excerpt": "Minimum net worth required is INR 4 crore as certified by a statutory auditor.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "CON-10",
+    "expected_status": "CONFLICTING",
+    "claim": "Maximum liability cap is 100 percent of contract fees.",
+    "evidence": [
+      {
+        "source_id": "pdf-liab-p11-c0",
+        "title": "liability_clause.pdf",
+        "page_number": 11,
+        "citation": "[liability_clause.pdf · Page 11]",
+        "excerpt": "Maximum liability cap is 100 percent of contract fees paid under the agreement.",
+        "source_type": "pdf"
+      },
+      {
+        "source_id": "web-liab-10",
+        "title": "Legal Addendum",
+        "url": "https://eprocure.example.gov/legal-addendum",
+        "excerpt": "Maximum liability cap is 200 percent of contract fees paid under the agreement.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "UNV-01",
+    "expected_status": "UNVERIFIED",
+    "claim": "Cybersecurity liability insurance of INR 10 crore is required.",
+    "evidence": []
+  },
+  {
+    "id": "UNV-02",
+    "expected_status": "UNVERIFIED",
+    "claim": "Data residency must be hosted strictly within Tier-4 data centers in Mumbai.",
+    "evidence": [
+      {
+        "source_id": "web-demo-1",
+        "title": "Demo search result (not a real source)",
+        "url": null,
+        "excerpt": "Demo mode: no live source was retrieved for: data residency",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "UNV-03",
+    "expected_status": "UNVERIFIED",
+    "claim": "Penalty interest on delayed vendor payments accrues at 12 percent annually.",
+    "evidence": [
+      {
+        "source_id": "pdf-misc-p1-c0",
+        "title": "general_overview.pdf",
+        "page_number": 1,
+        "citation": "[general_overview.pdf · Page 1]",
+        "excerpt": "This procurement covers municipal street lighting maintenance across three zones.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "UNV-04",
+    "expected_status": "UNVERIFIED",
+    "claim": "Source code escrow is mandatory upon Phase 1 UAT sign-off.",
+    "evidence": []
+  },
+  {
+    "id": "UNV-05",
+    "expected_status": "UNVERIFIED",
+    "claim": "Foreign currency bids in USD are permitted for international OEMs.",
+    "evidence": [
+      {
+        "source_id": "web-unrelated-5",
+        "title": "Portal Maintenance Window",
+        "url": "https://eprocure.example.gov/maintenance",
+        "excerpt": "The e-procurement portal will undergo scheduled maintenance on Sunday.",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "UNV-06",
+    "expected_status": "UNVERIFIED",
+    "claim": "Key personnel cannot be replaced during the first 12 months without penalty.",
+    "evidence": []
+  },
+  {
+    "id": "UNV-07",
+    "expected_status": "UNVERIFIED",
+    "claim": "Environmental clearance certificate must be submitted prior to site mobilization.",
+    "evidence": [
+      {
+        "source_id": "web-demo-1",
+        "title": "Demo search result (not a real source)",
+        "url": null,
+        "excerpt": "Demo mode: no live source was retrieved for: environmental clearance",
+        "source_type": "web"
+      }
+    ]
+  },
+  {
+    "id": "UNV-08",
+    "expected_status": "UNVERIFIED",
+    "claim": "Bid evaluation weightage is 70 percent technical and 30 percent financial.",
+    "evidence": [
+      {
+        "source_id": "pdf-cover-p1-c0",
+        "title": "cover_letter.pdf",
+        "page_number": 1,
+        "citation": "[cover_letter.pdf · Page 1]",
+        "excerpt": "Thank you for downloading the tender dossier from the official portal.",
+        "source_type": "pdf"
+      }
+    ]
+  },
+  {
+    "id": "UNV-09",
+    "expected_status": "UNVERIFIED",
+    "claim": "Quarterly third-party penetration testing is required post go-live.",
+    "evidence": []
+  },
+  {
+    "id": "UNV-10",
+    "expected_status": "UNVERIFIED",
+    "claim": "Price variation clause applies if steel index changes by more than 5 percent.",
+    "evidence": [
+      {
+        "source_id": "web-unrelated-10",
+        "title": "Helpdesk Contact",
+        "url": "https://eprocure.example.gov/helpdesk",
+        "excerpt": "For login issues contact the technical helpdesk between 9 AM and 6 PM.",
+        "source_type": "web"
+      }
+    ]
+  }
+]

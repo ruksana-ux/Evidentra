@@ -1,0 +1,268 @@
+{
+  "benchmark": "Evidentra 30-Case Claim Verification Accuracy Benchmark",
+  "mode": "offline-deterministic",
+  "evidentra_verifier": {
+    "total_cases": 30,
+    "correct": 29,
+    "overall_accuracy": 0.9667,
+    "unsupported_claim_catch_rate": 0.95,
+    "per_class": {
+      "SUPPORTED": {
+        "precision": 0.9091,
+        "recall": 1.0,
+        "f1": 0.9524,
+        "support": 10
+      },
+      "CONFLICTING": {
+        "precision": 1.0,
+        "recall": 0.9,
+        "f1": 0.9474,
+        "support": 10
+      },
+      "UNVERIFIED": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 10
+      }
+    }
+  },
+  "single_pass_baseline": {
+    "total_cases": 30,
+    "correct": 10,
+    "overall_accuracy": 0.3333,
+    "unsupported_claim_catch_rate": 0.0,
+    "per_class": {
+      "SUPPORTED": {
+        "precision": 0.3333,
+        "recall": 1.0,
+        "f1": 0.5,
+        "support": 10
+      },
+      "CONFLICTING": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 10
+      },
+      "UNVERIFIED": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 10
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "SUP-01",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-02",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-03",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-04",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.91,
+      "pass": true
+    },
+    {
+      "id": "SUP-05",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-06",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-07",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-08",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-09",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "SUP-10",
+      "expected": "SUPPORTED",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": true
+    },
+    {
+      "id": "CON-01",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-02",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-03",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-04",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-05",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-06",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-07",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-08",
+      "expected": "CONFLICTING",
+      "predicted": "SUPPORTED",
+      "confidence": 0.95,
+      "pass": false
+    },
+    {
+      "id": "CON-09",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "CON-10",
+      "expected": "CONFLICTING",
+      "predicted": "CONFLICTING",
+      "confidence": 0.85,
+      "pass": true
+    },
+    {
+      "id": "UNV-01",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-02",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-03",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.2,
+      "pass": true
+    },
+    {
+      "id": "UNV-04",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-05",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.2,
+      "pass": true
+    },
+    {
+      "id": "UNV-06",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-07",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-08",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.2,
+      "pass": true
+    },
+    {
+      "id": "UNV-09",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.0,
+      "pass": true
+    },
+    {
+      "id": "UNV-10",
+      "expected": "UNVERIFIED",
+      "predicted": "UNVERIFIED",
+      "confidence": 0.2,
+      "pass": true
+    }
+  ]
+}

@@ -112,6 +112,25 @@ Completed jobs can be exported via `GET /api/jobs/{job_id}/export?format=md|json
 - Exact `[filename · Page X]` PDF and web URL citations
 - Canonical `SHA-256` provenance verification hash and UTC timestamp
 
+## Evaluation Benchmark (`evals/`)
+Evidentra includes a reproducible 30-case due-diligence verification benchmark (`evals/dataset.json`: 10 `SUPPORTED`, 10 `CONFLICTING`, 10 `UNVERIFIED`) comparing the two-stage verifier against an unverified single-pass baseline:
+
+| Metric | Evidentra Two-Stage Verifier | Unverified Single-Pass Baseline |
+| --- | --- | --- |
+| Overall Accuracy (30 cases) | **96.7%** (29/30) | 33.3% (10/30) |
+| Unsupported-Claim Catch Rate | **95.0%** (19/20) | 0.0% (0/20) |
+| `SUPPORTED` (P / R / F1) | 90.9% / 100.0% / 95.2% | 33.3% / 100.0% / 50.0% |
+| `CONFLICTING` (P / R / F1) | 100.0% / 90.0% / 94.7% | 0.0% / 0.0% / 0.0% |
+| `UNVERIFIED` (P / R / F1) | 100.0% / 100.0% / 100.0% | 0.0% / 0.0% / 0.0% |
+
+Reproduce offline and regenerate `evals/results.json`:
+```bash
+python evals/run_eval.py
+```
+
+## Production Deployment
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and [`render.yaml`](render.yaml) for deploying the FastAPI backend on **Render** and the Next.js 16 frontend on **Vercel** with Supabase `pgvector` and Upstash Redis.
+
 ## Main workflow
 1. Create a research request.
 2. Planner creates sub-questions and the graph pauses at `interrupt()`.
