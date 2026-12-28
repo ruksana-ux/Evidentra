@@ -98,9 +98,29 @@ def test_research_lifecycle_and_sse_event_ordering():
                 ("node", "pdf_researcher"),
                 ("node", "verifier"),
                 ("node", "critic"),
+                ("node", "follow_up_research"),
+                ("node", "verifier"),
+                ("node", "critic"),
                 ("node", "synthesizer"),
                 ("result", "completed"),
             ]
+            assert len(completed_job["verification_hash"]) == 64
+
+            # Verify executive report exports (md, json, pdf)
+            md_export = await client.get(f"/api/jobs/{job_id}/export?format=md")
+            assert md_export.status_code == 200
+            assert completed_job["verification_hash"] in md_export.text
+
+            json_export = await client.get(f"/api/jobs/{job_id}/export?format=json")
+            assert json_export.status_code == 200
+            audit = json_export.json()
+            assert audit["verification_hash"] == completed_job["verification_hash"]
+            assert len(audit["claims"]) >= 1
+
+            pdf_export = await client.get(f"/api/jobs/{job_id}/export?format=pdf")
+            assert pdf_export.status_code == 200
+            assert pdf_export.headers["content-type"] == "application/pdf"
+            assert pdf_export.content.startswith(b"%PDF")
 
     asyncio.run(_run())
 

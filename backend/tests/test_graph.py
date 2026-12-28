@@ -91,8 +91,13 @@ def test_graph_interrupt_edit_and_resume_to_completion(monkeypatch):
             "pdf_researcher",
             "verifier",
             "critic",
+            "follow_up_research",
+            "verifier",
+            "critic",
             "synthesizer",
         ]
+        assert completed["critic_loops"] == 1
+        assert len(completed["verification_hash"]) == 64
 
     asyncio.run(_run())
 
@@ -317,6 +322,94 @@ def test_search_web_demo_fallback_and_mocked_tavily(monkeypatch):
     ]
 
 
+def test_two_stage_verifier_supported_conflicting_unverified_and_sha256():
+    from app.services.provenance import compute_verification_hash
+    from app.services.verifier import score_claim_entailment
+
+    supported = score_claim_entailment(
+        "Minimum turnover requirement is INR 5 crore for eligibility.",
+        [
+            {
+                "source_id": "pdf-tender-p2-c0",
+                "title": "tender.pdf",
+                "page_number": 2,
+                "citation": "[tender.pdf · Page 2]",
+                "excerpt": "Bidders must have minimum turnover requirement of INR 5 crore for eligibility.",
+                "source_type": "pdf",
+            }
+        ],
+    )
+    assert supported["status"] == "SUPPORTED"
+    assert supported["confidence"] >= 0.7
+    assert supported["citations"] == ["[tender.pdf · Page 2]"]
+
+    conflicting = score_claim_entailment(
+        "Submission deadline is 15 April 2026.",
+        [
+            {
+                "source_id": "pdf-a-p1-c0",
+                "title": "notice_a.pdf",
+                "page_number": 1,
+                "citation": "[notice_a.pdf · Page 1]",
+                "excerpt": "Submission deadline is 15 April 2026 for all bidders.",
+                "source_type": "pdf",
+            },
+            {
+                "source_id": "web-1",
+                "title": "Corrigendum",
+                "url": "https://example.gov/corrigendum",
+                "excerpt": "Submission deadline is extended to 30 April 2026 for all bidders.",
+                "source_type": "web",
+            },
+        ],
+    )
+    assert conflicting["status"] == "CONFLICTING"
+    assert conflicting["confidence"] >= 0.8
+
+    unverified = score_claim_entailment(
+        "Performance guarantee is 10 percent.",
+        [
+            {
+                "source_id": "web-demo-1",
+                "title": "Demo",
+                "excerpt": "Demo mode: no live source was retrieved",
+                "source_type": "web",
+            }
+        ],
+    )
+    assert unverified["status"] == "UNVERIFIED"
+    assert unverified["confidence"] == 0.0
+
+    h1 = compute_verification_hash("job-1", "job-1", [supported, conflicting], ["[tender.pdf · Page 2]"])
+    h2 = compute_verification_hash("job-1", "job-1", [conflicting, supported], ["[tender.pdf · Page 2]"])
+    h3 = compute_verification_hash("job-1", "job-1", [supported, unverified], ["[tender.pdf · Page 2]"])
+    assert len(h1) == 64
+    assert h1 == h2  # Deterministic regardless of claim ordering
+    assert h1 != h3
+
+
+def test_critic_single_loop_cap():
+    first = critic_node(
+        {
+            "question": "Check compliance deadlines",
+            "claims": [{"text": "Deadline unknown", "status": "UNVERIFIED"}],
+            "critic_loops": 0,
+        }
+    )
+    assert first["needs_follow_up"] is True
+    assert first["critic_loops"] == 1
+
+    second = critic_node(
+        {
+            "question": "Check compliance deadlines",
+            "claims": [{"text": "Deadline unknown", "status": "UNVERIFIED"}],
+            "critic_loops": 1,
+        }
+    )
+    assert second["needs_follow_up"] is False
+    assert second["follow_up_query"] == ""
+
+
 def test_synthesizer_formats_sources_and_critic():
     out = synthesizer_node(
         {
@@ -344,4 +437,4 @@ def test_synthesizer_formats_sources_and_critic():
     )
     assert "# Research report" in out["report"]
     assert "pdf-a-p1" in out["report"]
-    assert "page 1" in out["report"]
+    assert "[a.pdf · Page 1]" in out["report"]

@@ -6,44 +6,46 @@
 
 Evidence-verified autonomous research platform: LangGraph + FastAPI + Next.js.
 
-## What this starter includes
-- FastAPI API for creating research jobs, approving plans, and streaming job events over SSE.
-- LangGraph workflow with a human approval interrupt.
-- Planner, web researcher, PDF researcher, verifier, critic, and synthesizer nodes.
-- Tavily web search integration and PDF text extraction.
-- Claim-level evidence status model: SUPPORTED, CONFLICTING, UNVERIFIED.
-- Next.js dashboard with plan approval and live event timeline.
-- PostgreSQL schema with pgvector extension and Docker Compose for local infrastructure.
+## Overview
+- FastAPI API for creating research jobs, approving plans, streaming job events over SSE, and exporting executive reports (`md`, `json`, `pdf`).
+- Durable LangGraph workflow with human-in-the-loop `interrupt()` pause/resume via `AsyncPostgresSaver` (and `MemorySaver` offline fallback).
+- Two-stage claim entailment verifier (`SUPPORTED`, `CONFLICTING`, `UNVERIFIED`) with confidence scores, rationales, and a bounded `critic` follow-up loop (`max_critic_loops=1`).
+- Tamper-evident `SHA-256` provenance hashes computed over `(job_id, thread_id, sorted claims, verdicts, citations)`.
+- Upstash Redis Streams (`evidentra:sse:{job_id}`) event broker with reconnect replay and in-memory fallback.
+- PyMuPDF page-offset chunking + `all-MiniLM-L6-v2` (384-dim) `pgvector` hybrid retrieval and Tavily web search.
+- Next.js dashboard with plan approval, color-coded evidence matrix, expandable source cards, copyable SHA-256 hash, and 1-click report exports.
 
-## Important maturity note
-This is a development starter, not a certified production due-diligence product. The included event broker and local job registry are process-local to make the first run easy. Before multi-instance production, replace them with Redis Streams/PubSub or a durable event table, add authentication/tenant isolation, durable upload storage, rate limits, observability, migrations, and security review. Never treat an LLM's status label as legal or financial assurance.
+> [!NOTE]
+> Never treat an automated verification label as legal, financial, or compliance advice without qualified human review. See `docs/PRODUCTION_HARDENING.md` for multi-tenant deployment guidance.
 
 ## System Architecture
 
 ```mermaid
 flowchart LR
     subgraph Client["Frontend"]
-        FE["Next.js 16 Frontend<br/>(Plan Approval Editor & Live SSE Timeline)"]
+        FE["Next.js 16 Frontend - Plan Editor, Evidence Matrix, Exports"]
     end
 
     subgraph API["API & Event Broker"]
-        FA["FastAPI API & SSE Event Broker"]
+        FA["FastAPI API, SSE Broker, Export Engine (MD / JSON / PDF)"]
     end
 
     subgraph Graph["LangGraph Stateful Orchestrator"]
         PL["Planner"] --> INT["interrupt() Human Approval"]
         INT --> WR["Web Researcher"]
         INT --> PR["PDF Researcher"]
-        WR --> VER["Verifier<br/>[SUPPORTED / CONFLICTING / UNVERIFIED]"]
+        WR --> VER["Two-Stage Verifier (SUPPORTED / CONFLICTING / UNVERIFIED)"]
         PR --> VER
-        VER --> CR["Critic"]
-        CR --> SYN["Synthesizer"]
+        VER --> CR["Critic (max_critic_loops=1)"]
+        CR -->|Unverified & loop=0| FU["Follow-up Retrieval"]
+        FU --> VER
+        CR -->|Done| SYN["Synthesizer + SHA-256 Provenance"]
     end
 
     subgraph Storage["Storage & Retrieval Layer"]
-        PG["Supabase PostgreSQL + pgvector<br/>(document_chunks 384-dim)"]
-        CP["AsyncPostgresSaver<br/>(MemorySaver in demo mode)"]
-        RD["Upstash Redis Streams<br/>(evidentra:sse:{job_id})"]
+        PG["Supabase PostgreSQL + pgvector (document_chunks 384-dim)"]
+        CP["AsyncPostgresSaver (MemorySaver in demo mode)"]
+        RD["Upstash Redis Streams (evidentra:sse:{job_id})"]
         PDF["PyMuPDF + all-MiniLM-L6-v2"]
         TAV["Tavily Search Service"]
     end
@@ -102,7 +104,13 @@ Open http://localhost:3000
 ```bash
 docker compose -f infrastructure/docker-compose.yml up -d
 ```
-Then configure `DATABASE_URL` and `REDIS_URL` in backend/.env. The starter currently uses the in-process graph checkpointer for the simplest first run; see `docs/PRODUCTION_HARDENING.md` before deploying. Add a compatible LangGraph Postgres checkpointer and run migrations before enabling durable pause/resume in production.
+Then configure `DATABASE_URL` and `REDIS_URL` in `backend/.env`. When `DATABASE_URL` is set and `LLM_PROVIDER!=demo`, Evidentra uses `AsyncPostgresSaver` and `pgvector` automatically; see `docs/PRODUCTION_HARDENING.md` for production hardening checklists.
+
+## Executive Report Exports
+Completed jobs can be exported via `GET /api/jobs/{job_id}/export?format=md|json|pdf` (or directly from the dashboard), including:
+- Color-coded claim verification matrix (`SUPPORTED`, `CONFLICTING`, `UNVERIFIED`) with confidence scores and rationales
+- Exact `[filename · Page X]` PDF and web URL citations
+- Canonical `SHA-256` provenance verification hash and UTC timestamp
 
 ## Main workflow
 1. Create a research request.

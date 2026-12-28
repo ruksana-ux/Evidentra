@@ -1,6 +1,7 @@
 from typing import Annotated, Any, NotRequired, TypedDict
 import operator
 
+
 class ResearchState(TypedDict):
     research_id: str
     question: str
@@ -13,5 +14,10 @@ class ResearchState(TypedDict):
     pdf_evidence: NotRequired[list[dict[str, Any]]]
     claims: NotRequired[list[dict[str, Any]]]
     critique: NotRequired[str]
+    critic_loops: NotRequired[int]
+    needs_follow_up: NotRequired[bool]
+    follow_up_query: NotRequired[str]
     report: NotRequired[str]
+    verification_hash: NotRequired[str]
+    verified_at: NotRequired[str]
     events: NotRequired[Annotated[list[dict[str, Any]], operator.add]]

@@ -4,6 +4,7 @@ from langgraph.types import Command, interrupt
 
 from app.agents.nodes import (
     critic_node,
+    follow_up_research_node,
     pdf_researcher_node,
     planner_node,
     synthesizer_node,
@@ -52,6 +53,10 @@ def route_after_approval(state):
     return "web_researcher" if state.get("approved") else END
 
 
+def route_after_critic(state):
+    return "follow_up_research" if state.get("needs_follow_up") else "synthesizer"
+
+
 def should_use_postgres_checkpointer() -> bool:
     return bool((settings.database_url or "").strip()) and (settings.llm_provider or "demo").lower() != "demo"
 
@@ -64,6 +69,7 @@ def build_graph(checkpointer=None):
     builder.add_node("pdf_researcher", pdf_researcher_node)
     builder.add_node("verifier", verifier_node)
     builder.add_node("critic", critic_node)
+    builder.add_node("follow_up_research", follow_up_research_node)
     builder.add_node("synthesizer", synthesizer_node)
     builder.add_edge(START, "planner")
     builder.add_edge("planner", "approval_gate")
@@ -75,7 +81,12 @@ def build_graph(checkpointer=None):
     builder.add_edge("web_researcher", "pdf_researcher")
     builder.add_edge("pdf_researcher", "verifier")
     builder.add_edge("verifier", "critic")
-    builder.add_edge("critic", "synthesizer")
+    builder.add_conditional_edges(
+        "critic",
+        route_after_critic,
+        {"follow_up_research": "follow_up_research", "synthesizer": "synthesizer"},
+    )
+    builder.add_edge("follow_up_research", "verifier")
     builder.add_edge("synthesizer", END)
     return builder.compile(checkpointer=checkpointer or InMemorySaver())
 

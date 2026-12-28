@@ -1,17 +1,23 @@
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from langgraph.types import Command
 
 from app.core.config import settings
 import app.graph.workflow as workflow_module
 from app.schemas.research import PlanApproval, ResearchCreate
 from app.services.events import event_broker
+from app.services.export import (
+    render_json_audit_trail,
+    render_markdown_report,
+    render_pdf_report,
+)
 from app.services.pdf import extract_pdf
 
 JOBS: dict[str, dict] = {}
@@ -34,7 +40,7 @@ async def lifespan(_app: FastAPI):
     await event_broker.close()
 
 
-app = FastAPI(title="Evidentra API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Evidentra API", version="0.3.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin],
@@ -76,6 +82,9 @@ async def run_graph(job_id: str, initial=None, command=None):
             job["status"] = "completed" if result.get("report") else "cancelled"
             job["report"] = result.get("report")
             job["claims"] = result.get("claims", [])
+            job["sources"] = result.get("web_evidence", []) + result.get("pdf_evidence", [])
+            job["verification_hash"] = result.get("verification_hash")
+            job["verified_at"] = result.get("verified_at")
             await event_broker.publish(
                 job_id,
                 {
@@ -83,6 +92,7 @@ async def run_graph(job_id: str, initial=None, command=None):
                     "status": job["status"],
                     "message": "Workflow finished",
                     "report": job.get("report"),
+                    "verification_hash": job.get("verification_hash"),
                 },
             )
     except Exception as exc:
@@ -105,6 +115,9 @@ async def create_research(payload: ResearchCreate):
         "status": "planning",
         "report": None,
         "claims": [],
+        "sources": [],
+        "verification_hash": None,
+        "verified_at": None,
     }
     EVENT_OFFSETS[job_id] = 0
     event_broker.init_job(job_id)
@@ -123,6 +136,7 @@ async def create_research(payload: ResearchCreate):
 
 
 @app.get("/api/research/{job_id}")
+@app.get("/api/jobs/{job_id}")
 async def get_research(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(404, "Research job not found")
@@ -167,6 +181,40 @@ async def stream_events(job_id: str):
         event_broker.stream(job_id, lambda jid: JOBS[jid]["status"]),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/jobs/{job_id}/export")
+@app.get("/api/research/{job_id}/export")
+async def export_report(
+    job_id: str,
+    format: Literal["md", "json", "pdf"] = Query(default="md"),
+):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    job = JOBS[job_id]
+    if job["status"] != "completed":
+        raise HTTPException(409, "Report export is available only for completed jobs")
+
+    if format == "md":
+        content = render_markdown_report(job)
+        return Response(
+            content=content,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="evidentra-{job_id}.md"'},
+        )
+    if format == "json":
+        content = render_json_audit_trail(job)
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="evidentra-{job_id}.json"'},
+        )
+    pdf_bytes = render_pdf_report(job)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="evidentra-{job_id}.pdf"'},
     )
 
 

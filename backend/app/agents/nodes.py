@@ -1,5 +1,9 @@
+from datetime import datetime, timezone
+
 from app.services.pdf import index_pdf_chunks, search_pdf_chunks
+from app.services.provenance import compute_verification_hash
 from app.services.search import search_web
+from app.services.verifier import format_citation, verify_evidence
 
 
 def planner_node(state):
@@ -72,28 +76,7 @@ def pdf_researcher_node(state):
 
 def verifier_node(state):
     evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
-    if not evidence or all("Demo mode:" in e.get("excerpt", "") for e in evidence):
-        claims = [
-            {
-                "text": "No independently verifiable evidence has been retrieved for this research request.",
-                "status": "UNVERIFIED",
-                "evidence_ids": [],
-                "explanation": "The system is in demo mode or the available sources did not provide supporting evidence.",
-            }
-        ]
-    else:
-        claims = []
-        for item in evidence[:12]:
-            excerpt = " ".join(item.get("excerpt", "").split())[:450]
-            citation = item.get("citation") or item.get("title", "")
-            claims.append(
-                {
-                    "text": f"Evidence excerpt ({citation}): {excerpt}" if citation else f"Evidence excerpt: {excerpt}",
-                    "status": "UNVERIFIED",
-                    "evidence_ids": [item["source_id"]],
-                    "explanation": "Retrieved excerpt is available, but semantic entailment and independent corroboration require review.",
-                }
-            )
+    claims = verify_evidence(evidence)
     return {
         "claims": claims,
         "events": [
@@ -101,19 +84,47 @@ def verifier_node(state):
                 "type": "node",
                 "node": "verifier",
                 "status": "completed",
-                "message": f"Prepared {len(claims)} evidence item(s) for verification",
+                "message": f"Verified {len(claims)} atomic claim(s)",
             }
         ],
     }
 
 
 def critic_node(state):
-    unverified = sum(1 for c in state.get("claims", []) if c["status"] != "SUPPORTED")
+    claims = state.get("claims", [])
+    unverified_items = [c for c in claims if c.get("status") == "UNVERIFIED"]
+    non_supported = sum(1 for c in claims if c.get("status") != "SUPPORTED")
+    loops = state.get("critic_loops", 0)
+
+    if unverified_items and loops < 1:
+        lead_text = unverified_items[0].get("text", "")[:120]
+        follow_up_query = f"{state.get('question', '')} {lead_text}".strip()[:220]
+        critique = (
+            f"{non_supported} item(s) are not marked SUPPORTED. "
+            "Triggering targeted follow-up retrieval (loop 1/1)."
+        )
+        return {
+            "critic_loops": loops + 1,
+            "needs_follow_up": True,
+            "follow_up_query": follow_up_query,
+            "critique": critique,
+            "events": [
+                {
+                    "type": "node",
+                    "node": "critic",
+                    "status": "completed",
+                    "message": "Targeted follow-up retrieval triggered for unverified claims",
+                }
+            ],
+        }
+
     critique = (
-        f"{unverified} item(s) are not marked SUPPORTED. Check source authority, date, "
+        f"{non_supported} item(s) are not marked SUPPORTED. Check source authority, date, "
         "context, and whether each excerpt directly entails its associated claim."
     )
     return {
+        "needs_follow_up": False,
+        "follow_up_query": "",
         "critique": critique,
         "events": [
             {
@@ -126,37 +137,84 @@ def critic_node(state):
     }
 
 
+def follow_up_research_node(state):
+    from app.main import DOCUMENT_STORE
+
+    query = state.get("follow_up_query") or state.get("question", "")
+    existing_web = list(state.get("web_evidence", []))
+    existing_pdf = list(state.get("pdf_evidence", []))
+
+    seen_web = {e.get("source_id") for e in existing_web}
+    for item in search_web(query, max_results=2):
+        if item.get("source_id") not in seen_web:
+            existing_web.append(item)
+            seen_web.add(item.get("source_id"))
+
+    seen_pdf = {e.get("source_id") for e in existing_pdf}
+    pdf_hits = search_pdf_chunks(
+        job_id=state.get("research_id"),
+        document_ids=state.get("document_ids", []),
+        query=query,
+        chunks_by_doc=DOCUMENT_STORE,
+        top_k=4,
+    )
+    for item in pdf_hits:
+        if item.get("source_id") not in seen_pdf:
+            existing_pdf.append(item)
+            seen_pdf.add(item.get("source_id"))
+
+    return {
+        "web_evidence": existing_web,
+        "pdf_evidence": existing_pdf,
+        "events": [
+            {
+                "type": "node",
+                "node": "follow_up_research",
+                "status": "completed",
+                "message": "Follow-up evidence retrieval completed",
+            }
+        ],
+    }
+
+
 def synthesizer_node(state):
     claims = state.get("claims", [])
     evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
+    citations = [format_citation(item) for item in evidence]
+    verified_at = datetime.now(timezone.utc).isoformat()
+    job_id = state.get("research_id", "")
+    verification_hash = compute_verification_hash(job_id, job_id, claims, citations)
+
     lines = [
         "# Research report",
         f"## Research question\n{state['question']}",
         f"## Scope\n{state.get('scope', 'Not specified')}",
+        f"## Provenance\n- **Verification Hash (SHA-256):** `{verification_hash}`\n- **Verified At (UTC):** `{verified_at}`",
         "## Executive summary",
         "This report is an evidence-review draft. It distinguishes retrieved material from verified conclusions. Do not rely on it as legal, financial, procurement or compliance advice without qualified review.",
         "## Findings and evidence status",
     ]
     for i, claim in enumerate(claims, 1):
+        rationale = claim.get("rationale") or claim.get("explanation") or ""
+        conf = claim.get("confidence", 0.0)
+        cit_list = claim.get("citations") or claim.get("evidence_ids") or []
         lines.append(
-            f"### Finding {i} — {claim['status']}\n{claim['text']}\n\n"
-            f"**Assessment:** {claim['explanation']}\n"
-            f"**Evidence IDs:** {', '.join(claim.get('evidence_ids', [])) or 'None'}"
+            f"### Finding {i} — {claim['status']} (confidence: {conf:.2f})\n{claim['text']}\n\n"
+            f"**Assessment:** {rationale}\n"
+            f"**Citations:** {', '.join(cit_list) or 'None'}"
         )
     lines += ["## Sources"]
     for item in evidence:
-        citation = item.get("citation")
-        if citation:
-            lines.append(f"- **{item['source_id']}**: {citation} {item.get('url') or ''}".rstrip())
-        else:
-            loc = f" — page {item['page']}" if item.get("page") else ""
-            lines.append(f"- **{item['source_id']}**: {item['title']}{loc}. {item.get('url') or ''}".rstrip())
+        citation = format_citation(item)
+        lines.append(f"- **{item['source_id']}**: {citation} {item.get('url') or ''}".rstrip())
     lines += [
         f"## Critic review\n{state.get('critique', '')}",
         "## Limitations\nSource coverage, recency, authenticity and legal interpretation must be checked by a human reviewer.",
     ]
     return {
         "report": "\n\n".join(lines),
+        "verification_hash": verification_hash,
+        "verified_at": verified_at,
         "events": [
             {
                 "type": "node",
