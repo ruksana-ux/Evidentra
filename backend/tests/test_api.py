@@ -6,18 +6,20 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.config import settings
-from app.main import DOCUMENT_STORE, EVENT_OFFSETS, EVENTS, JOBS, QUEUES, app
+from app.main import DOCUMENT_STORE, EVENT_OFFSETS, JOBS, app
+from app.services.events import event_broker
 
 
 @pytest.fixture(autouse=True)
 def reset_in_memory_state(monkeypatch):
     JOBS.clear()
     DOCUMENT_STORE.clear()
-    EVENTS.clear()
     EVENT_OFFSETS.clear()
-    QUEUES.clear()
+    event_broker.clear()
     monkeypatch.setattr(settings, "tavily_api_key", "")
     monkeypatch.setattr(settings, "llm_provider", "demo")
+    monkeypatch.setattr(settings, "database_url", "")
+    monkeypatch.setattr(settings, "redis_url", "")
 
 
 async def _wait_for_status(client: AsyncClient, job_id: str, target: str, timeout: float = 5.0):
@@ -167,5 +169,58 @@ def test_upload_pdf_and_run_research_with_document(tmp_path, monkeypatch):
             )
             completed = await _wait_for_status(client, job_id, "completed")
             assert "Bid security EMD is INR 2,00,000" in completed["report"]
+            assert "[emd_clause.pdf · Page 1]" in completed["report"]
+
+            # Verify /api/jobs/{job_id}/events alias replays all events
+            alias_sse = await client.get(f"/api/jobs/{job_id}/events")
+            assert alias_sse.status_code == 200
+            assert "event: done" in alias_sse.text
+            assert "synthesizer" in alias_sse.text
+
+    asyncio.run(_run())
+
+
+def test_redis_streams_sse_namespace_and_replay(monkeypatch):
+    import json as _json
+    from app.services.events import EventBroker, stream_key
+
+    assert stream_key("job-42") == "evidentra:sse:job-42"
+
+    fake_streams: dict[str, list[tuple[str, dict]]] = {}
+
+    class FakeRedis:
+        async def xadd(self, key: str, fields: dict):
+            entries = fake_streams.setdefault(key, [])
+            entry_id = f"{len(entries) + 1}-0"
+            entries.append((entry_id, fields))
+            return entry_id
+
+        async def xrange(self, key: str, min: str = "-", max: str = "+"):
+            return list(fake_streams.get(key, []))
+
+        async def xread(self, streams: dict, block: int = 0, count: int = 10):
+            return []
+
+        async def aclose(self):
+            return None
+
+    async def _run():
+        broker = EventBroker()
+        monkeypatch.setattr(settings, "redis_url", "rediss://default:token@upstash.example:6379")
+        broker._redis = FakeRedis()
+
+        await broker.publish("job-42", {"type": "node", "node": "planner", "status": "completed"})
+        await broker.publish("job-42", {"type": "status", "status": "awaiting_approval"})
+
+        assert "evidentra:sse:job-42" in fake_streams
+        history = await broker.history("job-42")
+        assert [e["type"] for e in history] == ["node", "status"]
+
+        chunks = []
+        async for chunk in broker.stream("job-42", lambda _jid: "completed"):
+            chunks.append(chunk)
+        assert any("planner" in c for c in chunks)
+        assert chunks[-1] == "event: done\ndata: {}\n\n"
+        _json.loads(chunks[0].removeprefix("data: ").strip())
 
     asyncio.run(_run())

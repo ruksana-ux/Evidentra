@@ -1,113 +1,174 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
-import asyncio, json, shutil
-from app.core.config import settings
-from app.schemas.research import ResearchCreate, PlanApproval
-from app.graph.workflow import graph
-from app.services.pdf import extract_pdf
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 
-app = FastAPI(title="Evidentra API", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware, allow_origins=[settings.frontend_origin],
-    allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
-)
+from app.core.config import settings
+import app.graph.workflow as workflow_module
+from app.schemas.research import PlanApproval, ResearchCreate
+from app.services.events import event_broker
+from app.services.pdf import extract_pdf
 
 JOBS: dict[str, dict] = {}
 DOCUMENT_STORE: dict[str, list[dict]] = {}
-EVENTS: dict[str, list[dict]] = {}
 EVENT_OFFSETS: dict[str, int] = {}
-QUEUES: dict[str, asyncio.Queue] = {}
 
-def publish(job_id: str, event: dict):
-    EVENTS.setdefault(job_id, []).append(event)
-    q = QUEUES.get(job_id)
-    if q:
-        q.put_nowait(event)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if workflow_module.should_use_postgres_checkpointer():
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+        async with AsyncPostgresSaver.from_conn_string(settings.database_url) as checkpointer:
+            await checkpointer.setup()
+            workflow_module.graph = workflow_module.build_graph(checkpointer=checkpointer)
+            yield
+    else:
+        workflow_module.graph = workflow_module.build_graph()
+        yield
+    await event_broker.close()
+
+
+app = FastAPI(title="Evidentra API", version="0.2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.frontend_origin],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 async def run_graph(job_id: str, initial=None, command=None):
     job = JOBS[job_id]
     config = {"configurable": {"thread_id": job_id}}
+    active_graph = workflow_module.graph
     try:
         if command is not None:
-            result = await graph.ainvoke(command, config=config)
+            result = await active_graph.ainvoke(command, config=config)
         else:
-            result = await graph.ainvoke(initial, config=config)
+            result = await active_graph.ainvoke(initial, config=config)
+
         all_events = result.get("events", [])
         offset = EVENT_OFFSETS.get(job_id, 0)
         for event in all_events[offset:]:
-            publish(job_id, event)
+            await event_broker.publish(job_id, event)
         EVENT_OFFSETS[job_id] = len(all_events)
-        snapshot = await graph.aget_state(config)
+
+        snapshot = await active_graph.aget_state(config)
         if snapshot and snapshot.next:
             job["status"] = "awaiting_approval"
             job["plan"] = snapshot.values.get("plan", [])
-            publish(job_id, {"type":"status","status":"awaiting_approval","message":"Review and approve the research plan"})
+            await event_broker.publish(
+                job_id,
+                {
+                    "type": "status",
+                    "status": "awaiting_approval",
+                    "message": "Review and approve the research plan",
+                },
+            )
         else:
             job["status"] = "completed" if result.get("report") else "cancelled"
             job["report"] = result.get("report")
             job["claims"] = result.get("claims", [])
-            publish(job_id, {"type":"result","status":job["status"],"message":"Workflow finished","report":job.get("report")})
+            await event_broker.publish(
+                job_id,
+                {
+                    "type": "result",
+                    "status": job["status"],
+                    "message": "Workflow finished",
+                    "report": job.get("report"),
+                },
+            )
     except Exception as exc:
         job["status"] = "failed"
-        publish(job_id, {"type":"error","message":str(exc)})
+        await event_broker.publish(job_id, {"type": "error", "message": str(exc)})
+
 
 @app.get("/health")
 async def health():
-    return {"status":"ok","service":"evidentra-api"}
+    return {"status": "ok", "service": "evidentra-api"}
+
 
 @app.post("/api/research")
 async def create_research(payload: ResearchCreate):
     job_id = str(uuid4())
-    JOBS[job_id] = {"id":job_id,"question":payload.question,"scope":payload.scope,"status":"planning","report":None,"claims":[]}
-    EVENTS[job_id] = []
+    JOBS[job_id] = {
+        "id": job_id,
+        "question": payload.question,
+        "scope": payload.scope,
+        "status": "planning",
+        "report": None,
+        "claims": [],
+    }
     EVENT_OFFSETS[job_id] = 0
-    QUEUES[job_id] = asyncio.Queue()
-    initial = {"research_id":job_id,"question":payload.question,"scope":payload.scope,"document_ids":payload.document_ids}
+    event_broker.init_job(job_id)
+    initial = {
+        "research_id": job_id,
+        "question": payload.question,
+        "scope": payload.scope,
+        "document_ids": payload.document_ids,
+    }
     asyncio.create_task(run_graph(job_id, initial=initial))
-    return {"research_id":job_id,"status":"planning","events_url":f"/api/research/{job_id}/events"}
+    return {
+        "research_id": job_id,
+        "status": "planning",
+        "events_url": f"/api/research/{job_id}/events",
+    }
+
 
 @app.get("/api/research/{job_id}")
 async def get_research(job_id: str):
-    if job_id not in JOBS: raise HTTPException(404, "Research job not found")
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
     return JOBS[job_id]
+
 
 @app.post("/api/research/{job_id}/approve")
 async def approve_plan(job_id: str, payload: PlanApproval):
-    if job_id not in JOBS: raise HTTPException(404, "Research job not found")
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
     if JOBS[job_id]["status"] != "awaiting_approval":
         raise HTTPException(409, "Job is not waiting for plan approval")
     if not payload.approved:
         JOBS[job_id]["status"] = "cancelled"
-        publish(job_id, {"type":"status","status":"cancelled","message":"User rejected the plan"})
-        return {"status":"cancelled"}
+        await event_broker.publish(
+            job_id,
+            {"type": "status", "status": "cancelled", "message": "User rejected the plan"},
+        )
+        return {"status": "cancelled"}
     JOBS[job_id]["status"] = "running"
-    asyncio.create_task(run_graph(job_id, command=Command(resume={
-        "approved":True, "sub_questions":payload.sub_questions,
-        "constraints":payload.constraints
-    })))
-    return {"status":"running"}
+    asyncio.create_task(
+        run_graph(
+            job_id,
+            command=Command(
+                resume={
+                    "approved": True,
+                    "sub_questions": payload.sub_questions,
+                    "constraints": payload.constraints,
+                }
+            ),
+        )
+    )
+    return {"status": "running"}
+
 
 @app.get("/api/research/{job_id}/events")
+@app.get("/api/jobs/{job_id}/events")
 async def stream_events(job_id: str):
-    if job_id not in JOBS: raise HTTPException(404, "Research job not found")
-    async def event_stream():
-        # Replay current in-memory events, then stream new events.
-        for item in EVENTS.get(job_id, []):
-            yield f"data: {json.dumps(item)}\n\n"
-        q = QUEUES.setdefault(job_id, asyncio.Queue())
-        while JOBS[job_id]["status"] not in ("completed","failed","cancelled"):
-            try:
-                item = await asyncio.wait_for(q.get(), timeout=15)
-                yield f"data: {json.dumps(item)}\n\n"
-            except asyncio.TimeoutError:
-                yield ": keep-alive\n\n"
-        yield "event: done\ndata: {}\n\n"
-    return StreamingResponse(event_stream(), media_type="text/event-stream",
-        headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    return StreamingResponse(
+        event_broker.stream(job_id, lambda jid: JOBS[jid]["status"]),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
 
 @app.post("/api/documents")
 async def upload_document(file: UploadFile = File(...)):
@@ -125,5 +186,9 @@ async def upload_document(file: UploadFile = File(...)):
                 destination.unlink(missing_ok=True)
                 raise HTTPException(413, "PDF exceeds configured upload limit")
             out.write(chunk)
-    DOCUMENT_STORE[doc_id] = extract_pdf(str(destination))
-    return {"document_id":doc_id,"filename":file.filename,"pages_extracted":len(DOCUMENT_STORE[doc_id])}
+    DOCUMENT_STORE[doc_id] = extract_pdf(str(destination), filename=file.filename)
+    return {
+        "document_id": doc_id,
+        "filename": file.filename,
+        "pages_extracted": len(DOCUMENT_STORE[doc_id]),
+    }

@@ -180,17 +180,93 @@ def test_pdf_extraction_in_memory_and_pdf_researcher(tmp_path, monkeypatch):
     extracted = extract_pdf(str(pdf_path))
     assert len(extracted) == 2
     assert extracted[0]["page"] == 1
-    assert extracted[0]["source_id"] == "pdf-tender_notice-p1"
+    assert extracted[0]["page_number"] == 1
+    assert extracted[0]["paragraph_index"] == 0
+    assert extracted[0]["char_start"] >= 0
+    assert extracted[0]["char_end"] > extracted[0]["char_start"]
+    assert extracted[0]["citation"] == "[tender_notice.pdf · Page 1]"
+    assert extracted[0]["source_id"] == "pdf-tender_notice-p1-c0"
     assert "5 years of experience" in extracted[0]["excerpt"]
     assert extracted[1]["page"] == 3
-    assert extracted[1]["source_id"] == "pdf-tender_notice-p3"
+    assert extracted[1]["page_number"] == 3
+    assert extracted[1]["citation"] == "[tender_notice.pdf · Page 3]"
+    assert extracted[1]["source_id"] == "pdf-tender_notice-p3-c1"
     assert extracted[1]["source_type"] == "pdf"
 
     import app.main as main_module
 
     monkeypatch.setitem(main_module.DOCUMENT_STORE, "doc-123", extracted)
-    node_out = pdf_researcher_node({"document_ids": ["doc-123"]})
+    node_out = pdf_researcher_node(
+        {"research_id": "job-pdf-1", "question": "submission deadline", "document_ids": ["doc-123"]}
+    )
     assert len(node_out["pdf_evidence"]) == 2
+    assert node_out["pdf_evidence"][0]["page_number"] == 3  # Ranked higher for 'submission deadline'
+
+
+def test_durable_checkpointer_resume_across_graph_instances(monkeypatch):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from app.graph.workflow import should_use_postgres_checkpointer
+
+    monkeypatch.setattr(settings, "database_url", "")
+    monkeypatch.setattr(settings, "llm_provider", "demo")
+    assert should_use_postgres_checkpointer() is False
+
+    monkeypatch.setattr(settings, "database_url", "postgresql://user:pass@localhost:5432/db")
+    monkeypatch.setattr(settings, "llm_provider", "demo")
+    assert should_use_postgres_checkpointer() is False
+
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    assert should_use_postgres_checkpointer() is True
+
+    monkeypatch.setattr(settings, "llm_provider", "demo")
+    monkeypatch.setattr(settings, "tavily_api_key", "")
+    shared_saver = InMemorySaver()
+    thread_id = f"restart-thread-{uuid4()}"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async def _run():
+        graph_before_restart = build_graph(checkpointer=shared_saver)
+        await graph_before_restart.ainvoke(
+            {
+                "research_id": thread_id,
+                "question": "Verify durable checkpointing across server restarts.",
+                "scope": "India",
+                "document_ids": [],
+            },
+            config=config,
+        )
+
+        # Simulate process restart with a fresh graph compiled against the same checkpointer
+        graph_after_restart = build_graph(checkpointer=shared_saver)
+        snapshot = await graph_after_restart.aget_state(config)
+        assert snapshot.next == ("approval_gate",)
+
+        resumed = await graph_after_restart.ainvoke(
+            Command(resume={"approved": True, "sub_questions": ["Verify checkpoint"], "constraints": []}),
+            config=config,
+        )
+        assert "# Research report" in resumed["report"]
+
+    asyncio.run(_run())
+
+
+def test_llm_provider_routing(monkeypatch):
+    from app.services.llm import get_chat_model
+
+    monkeypatch.setattr(settings, "llm_provider", "demo")
+    assert get_chat_model() is None
+
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "gem-test-key")
+    gemini_llm = get_chat_model()
+    assert gemini_llm is not None
+    assert "generativelanguage.googleapis.com" in str(gemini_llm.openai_api_base)
+
+    monkeypatch.setattr(settings, "llm_provider", "groq")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk-test-key")
+    groq_llm = get_chat_model()
+    assert groq_llm is not None
+    assert "api.groq.com" in str(groq_llm.openai_api_base)
 
 
 def test_search_web_demo_fallback_and_mocked_tavily(monkeypatch):

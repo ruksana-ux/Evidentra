@@ -23,19 +23,23 @@ CREATE TABLE IF NOT EXISTS research_documents (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Set vector dimension to match the embedding model selected for deployment.
--- Example below uses 1536 dimensions; change if your model emits a different size.
+-- Matches all-MiniLM-L6-v2 (384 dimensions) used by backend/app/services/pdf.py.
 CREATE TABLE IF NOT EXISTS document_chunks (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  tenant_id uuid NOT NULL,
-  document_id uuid NOT NULL REFERENCES research_documents(id) ON DELETE CASCADE,
-  page_number integer,
+  id bigserial PRIMARY KEY,
+  job_id text NOT NULL,
+  document_id text NOT NULL,
+  source_id text NOT NULL,
+  filename text NOT NULL,
+  page_number integer NOT NULL,
+  paragraph_index integer NOT NULL,
   chunk_index integer NOT NULL,
+  char_start integer NOT NULL,
+  char_end integer NOT NULL,
   content text NOT NULL,
-  embedding vector(1536),
-  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  embedding vector(384) NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_document_chunks_job_id ON document_chunks (job_id);
 CREATE INDEX IF NOT EXISTS document_chunks_embedding_idx
   ON document_chunks USING hnsw (embedding vector_cosine_ops);
 

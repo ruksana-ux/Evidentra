@@ -41,17 +41,20 @@ flowchart LR
     end
 
     subgraph Storage["Storage & Retrieval Layer"]
-        PG["PostgreSQL + pgvector"]
-        CP["Checkpointer"]
-        PDF["PyMuPDF Service"]
+        PG["Supabase PostgreSQL + pgvector<br/>(document_chunks 384-dim)"]
+        CP["AsyncPostgresSaver<br/>(MemorySaver in demo mode)"]
+        RD["Upstash Redis Streams<br/>(evidentra:sse:{job_id})"]
+        PDF["PyMuPDF + all-MiniLM-L6-v2"]
         TAV["Tavily Search Service"]
     end
 
     FE <-->|"REST + SSE Events"| FA
     FA <-->|"Invoke / Resume (thread_id)"| Graph
+    FA <-->|"Publish / Replay"| RD
     Graph <--> CP
     FA <--> PG
     PR <--> PDF
+    PDF <--> PG
     WR <--> TAV
 ```
 
@@ -82,7 +85,9 @@ cd backend
 pytest
 ```
 
-The graph has a deterministic demo mode when `LLM_PROVIDER=demo`; this allows you to test the workflow without API keys. Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` to enable LLM synthesis. Set `TAVILY_API_KEY` for live web research.
+The graph has a deterministic demo mode when `LLM_PROVIDER=demo`; this allows you to test the workflow without API keys or external databases. Set `LLM_PROVIDER` to `openai`, `gemini`, or `groq` with the corresponding API key (`OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY`) to enable LLM synthesis. Set `TAVILY_API_KEY` for live web research.
+
+When `DATABASE_URL` is configured (e.g. Supabase PostgreSQL + `pgvector`) and `LLM_PROVIDER!=demo`, Evidentra uses `AsyncPostgresSaver` for durable `interrupt()` pause/resume across restarts and indexes PDF chunks (`all-MiniLM-L6-v2`, 384-dim) in `document_chunks` for hybrid cosine similarity retrieval. When `REDIS_URL` is configured (e.g. Upstash `rediss://`), SSE events are published and replayed via Redis Streams under `evidentra:sse:{job_id}`.
 
 ## Frontend
 ```bash
