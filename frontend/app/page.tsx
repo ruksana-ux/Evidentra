@@ -1,8 +1,24 @@
 "use client";
 import { useEffect, useState } from "react";
-import { API, approveResearch, createResearch, getExportUrl, getResearch } from "@/lib/api";
+import {
+  API,
+  approveResearch,
+  createResearch,
+  getExportUrl,
+  getPageProof,
+  getResearch,
+  uploadDocument,
+  type PageProof,
+} from "@/lib/api";
 
 type Ev = { type?: string; node?: string; status?: string; message?: string; report?: string };
+type MathDiscrepancy = {
+  type?: string;
+  code?: string;
+  metric?: string;
+  detail?: string;
+  breakdown?: string;
+};
 type ClaimItem = {
   text: string;
   status: "SUPPORTED" | "CONFLICTING" | "UNVERIFIED";
@@ -11,6 +27,15 @@ type ClaimItem = {
   explanation?: string;
   citations?: string[];
   evidence_ids?: string[];
+  detail?: string | null;
+  math_verification?: {
+    checked?: boolean;
+    status?: string;
+    breakdown?: string[];
+    discrepancies?: MathDiscrepancy[];
+  } | null;
+  math_breakdown?: string[];
+  math_discrepancies?: MathDiscrepancy[];
 };
 type SourceItem = {
   source_id: string;
@@ -21,12 +46,40 @@ type SourceItem = {
   citation?: string;
   excerpt?: string;
   source_type?: string;
+  bbox?: number[];
+  normalized_bbox?: number[];
+  page_width?: number;
+  page_height?: number;
 };
+type ProofTarget = {
+  claim: ClaimItem;
+  filename: string;
+  pageNumber: number;
+  sourceId?: string;
+  citation: string;
+};
+type UploadedDoc = { id: string; filename: string; chunks: number };
 
 function verdictClass(status: string) {
   if (status === "SUPPORTED") return "pill verdict-supported";
   if (status === "CONFLICTING") return "pill verdict-conflicting";
   return "pill verdict-unverified";
+}
+
+function parsePdfCitation(citation: string): { filename: string; pageNumber: number } | null {
+  const match = citation.trim().match(/^\[(.+?)\s*·\s*Page\s+(\d+)\]$/i);
+  if (!match) return null;
+  const pageNumber = Number(match[2]);
+  if (!match[1] || !Number.isFinite(pageNumber) || pageNumber < 1) return null;
+  return { filename: match[1].trim(), pageNumber };
+}
+
+function mathStatusLabel(claim: ClaimItem) {
+  const status = claim.math_verification?.status || claim.detail || "";
+  if (status === "MATH_DISCREPANCY") return "MATH DISCREPANCY";
+  if (status === "OK" || status === "MATH_VERIFIED") return "MATH RECONCILED";
+  if (status === "NO_NUMERIC_CLAIMS") return "";
+  return status ? status.replace(/_/g, " ") : "";
 }
 
 export default function Home() {
@@ -46,6 +99,13 @@ export default function Home() {
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [documents, setDocuments] = useState<UploadedDoc[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [proofTarget, setProofTarget] = useState<ProofTarget | null>(null);
+  const [proof, setProof] = useState<PageProof | null>(null);
+  const [proofLoading, setProofLoading] = useState(false);
+  const [proofError, setProofError] = useState("");
 
   async function start() {
     setBusy(true);
@@ -56,8 +116,14 @@ export default function Home() {
     setClaims([]);
     setSources([]);
     setVerificationHash("");
+    setProofTarget(null);
+    setProof(null);
     try {
-      const data = await createResearch(question, scope);
+      const data = await createResearch(
+        question,
+        scope,
+        documents.map((doc) => doc.id)
+      );
       setJobId(data.research_id);
       setStatus(data.status);
     } catch (e) {
@@ -65,6 +131,102 @@ export default function Home() {
       setBusy(false);
     }
   }
+
+  async function handleUpload(file?: File) {
+    if (!file) return;
+    setUploading(true);
+    setUploadError("");
+    try {
+      const data = await uploadDocument(file);
+      setDocuments((old) => [
+        ...old,
+        {
+          id: data.document_id,
+          filename: data.filename,
+          chunks: data.chunks_extracted ?? data.pages_extracted ?? 0,
+        },
+      ]);
+    } catch (e) {
+      setUploadError(String(e));
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function openProof(claim: ClaimItem, citation: string) {
+    const parsed = parsePdfCitation(citation);
+    if (!parsed) return;
+    const pageSources = sources.filter(
+      (src) =>
+        (src.source_type === "pdf" || src.citation === citation) &&
+        (src.title === parsed.filename || src.citation === citation) &&
+        (src.page_number || src.page) === parsed.pageNumber
+    );
+    const claimTokens = new Set(
+      (claim.text.toLowerCase().match(/[a-z0-9]+/g) || []).filter((token) => token.length > 2)
+    );
+    const evidenceIds = new Set(claim.evidence_ids || []);
+    let matchingSource: SourceItem | undefined;
+    let bestScore = -1;
+    for (const src of pageSources) {
+      const excerptTokens = new Set(
+        (src.excerpt || "").toLowerCase().match(/[a-z0-9]+/g) || []
+      );
+      let overlap = 0;
+      claimTokens.forEach((token) => {
+        if (excerptTokens.has(token)) overlap += 1;
+      });
+      const score = overlap * 2 + (evidenceIds.has(src.source_id) ? 100 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        matchingSource = src;
+      }
+    }
+    setProofTarget({
+      claim,
+      filename: parsed.filename,
+      pageNumber: parsed.pageNumber,
+      sourceId: matchingSource?.source_id,
+      citation,
+    });
+  }
+
+  function closeProof() {
+    setProofTarget(null);
+    setProof(null);
+    setProofError("");
+    setProofLoading(false);
+  }
+
+  useEffect(() => {
+    if (!proofTarget || !jobId) return;
+    let alive = true;
+    setProof(null);
+    setProofError("");
+    setProofLoading(true);
+    getPageProof(jobId, proofTarget.filename, proofTarget.pageNumber, proofTarget.sourceId)
+      .then((data) => {
+        if (alive) setProof(data);
+      })
+      .catch((e) => {
+        if (alive) setProofError(String(e));
+      })
+      .finally(() => {
+        if (alive) setProofLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [proofTarget, jobId]);
+
+  useEffect(() => {
+    if (!proofTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeProof();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [proofTarget]);
 
   useEffect(() => {
     if (!jobId) return;
@@ -156,6 +318,25 @@ export default function Home() {
           <textarea className="input" rows={6} value={question} onChange={(e) => setQuestion(e.target.value)} />
           <label>Geographic / policy scope</label>
           <input className="input" value={scope} onChange={(e) => setScope(e.target.value)} />
+          <label>Supporting PDFs (optional)</label>
+          <input
+            className="input file-input"
+            type="file"
+            accept="application/pdf"
+            disabled={uploading || busy}
+            onChange={(e) => handleUpload(e.target.files?.[0])}
+          />
+          {uploading && <p className="muted">Extracting text and bounding boxes…</p>}
+          {uploadError && <p style={{ color: "#ff9d9d" }}>{uploadError}</p>}
+          {documents.length > 0 && (
+            <div className="row" style={{ marginBottom: 10 }}>
+              {documents.map((doc) => (
+                <span className="pill" key={doc.id}>
+                  PDF: {doc.filename} · {doc.chunks} chunk{doc.chunks === 1 ? "" : "s"}
+                </span>
+              ))}
+            </div>
+          )}
           <button className="btn" disabled={busy || question.trim().length < 12} onClick={start}>
             {busy ? "Research running…" : "Start autonomous research"}
           </button>
@@ -249,13 +430,38 @@ export default function Home() {
               <div className="muted" style={{ fontSize: 13 }}>
                 {claim.rationale || claim.explanation}
               </div>
+              {(() => {
+                const label = mathStatusLabel(claim);
+                if (!label) return null;
+                const discrepancy = (claim.math_discrepancies?.length ?? 0) > 0 || label === "MATH DISCREPANCY";
+                return (
+                  <div className={`claim-math-summary ${discrepancy ? "claim-math-alert" : "claim-math-ok"}`}>
+                    <b>{label}</b>
+                    {claim.math_breakdown && claim.math_breakdown.length > 0 && <span>{claim.math_breakdown[0]}</span>}
+                  </div>
+                );
+              })()}
               {claim.citations && claim.citations.length > 0 && (
                 <div className="row" style={{ marginTop: 8 }}>
-                  {claim.citations.map((cit, cIdx) => (
-                    <span className="pill" key={cIdx}>
-                      {cit}
-                    </span>
-                  ))}
+                  {claim.citations.map((cit, cIdx) => {
+                    const isPdfCitation = !!parsePdfCitation(cit);
+                    return isPdfCitation ? (
+                      <button
+                        type="button"
+                        className="pill citation-badge citation-badge-pdf"
+                        key={cIdx}
+                        onClick={() => openProof(claim, cit)}
+                        title="Open Visual Document Proof"
+                      >
+                        {cit}
+                        <span className="citation-proof-hint">Visual proof</span>
+                      </button>
+                    ) : (
+                      <span className="pill" key={cIdx}>
+                        {cit}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -311,6 +517,143 @@ export default function Home() {
         Research output is a decision-support draft. Verify primary sources and obtain qualified professional review for
         legal, financial or procurement decisions.
       </p>
+
+      {proofTarget && (
+        <div className="proof-backdrop" onClick={closeProof}>
+          <aside
+            className="proof-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Visual Document Proof"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="proof-header">
+              <div>
+                <span className="pill proof-kicker">VISUAL DOCUMENT PROOF</span>
+                <h2>{proofTarget.filename}</h2>
+                <p className="muted" style={{ margin: "4px 0 0" }}>
+                  Page {proofTarget.pageNumber}
+                  {proof ? ` · ${proof.page_width} × ${proof.page_height} pt` : ""}
+                </p>
+              </div>
+              <button type="button" className="btn-secondary" onClick={closeProof}>
+                Close
+              </button>
+            </div>
+
+            {(() => {
+              const label = mathStatusLabel(proofTarget.claim);
+              return (
+                <div className="row proof-status-row">
+                  <span className={verdictClass(proofTarget.claim.status)}>{proofTarget.claim.status}</span>
+                  {label && (
+                    <span className={`pill math-pill ${label === "MATH DISCREPANCY" ? "math-pill-alert" : "math-pill-ok"}`}>
+                      {label}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+
+            <p className="proof-claim-text">{proofTarget.claim.text}</p>
+
+            {proofLoading && <p className="muted">Rendering exact PDF page and bounding boxes…</p>}
+            {proofError && <p className="error-text">Unable to render page: {proofError}</p>}
+
+            {proof && (() => {
+              const primaryChunk =
+                proof.chunks.find((chunk) => chunk.source_id === proof.source_id) || proof.chunks[0];
+              const breakdown = Array.from(
+                new Set([
+                  ...(proofTarget.claim.math_breakdown || []),
+                  ...(proofTarget.claim.math_verification?.breakdown || []),
+                ])
+              );
+              const discrepancies =
+                proofTarget.claim.math_discrepancies ||
+                proofTarget.claim.math_verification?.discrepancies ||
+                [];
+              return (
+                <>
+                  <div
+                    className="proof-page"
+                    style={{ aspectRatio: `${proof.page_width} / ${proof.page_height}` }}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      className="proof-page-image"
+                      src={proof.image}
+                      alt={`${proof.filename} page ${proof.page_number}`}
+                    />
+                    {proof.highlights.map((highlight, idx) => {
+                      const nb = highlight.normalized_bbox;
+                      const box = nb
+                        ? {
+                            left: `${nb[0] * 100}%`,
+                            top: `${nb[1] * 100}%`,
+                            width: `${(nb[2] - nb[0]) * 100}%`,
+                            height: `${(nb[3] - nb[1]) * 100}%`,
+                          }
+                        : {
+                            left: `${(highlight.bbox[0] / proof.page_width) * 100}%`,
+                            top: `${(highlight.bbox[1] / proof.page_height) * 100}%`,
+                            width: `${((highlight.bbox[2] - highlight.bbox[0]) / proof.page_width) * 100}%`,
+                            height: `${((highlight.bbox[3] - highlight.bbox[1]) / proof.page_height) * 100}%`,
+                          };
+                      return (
+                        <div
+                          key={highlight.source_id || idx}
+                          className={`proof-highlight ${highlight.is_primary ? "proof-highlight-primary" : ""}`}
+                          style={box}
+                          title={highlight.excerpt || "Matched source paragraph"}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {primaryChunk && (
+                    <div className="proof-excerpt">
+                      <b>Matched paragraph</b>
+                      <span className="pill proof-bbox-pill">
+                        bbox [{primaryChunk.bbox?.map((v) => v.toFixed(1)).join(", ") || "n/a"}]
+                      </span>
+                      <p>{primaryChunk.excerpt}</p>
+                    </div>
+                  )}
+
+                  <div className="proof-math">
+                    <div className="between">
+                      <h3>Deterministic math reconciliation</h3>
+                      <span className="pill">AST-safe · Decimal</span>
+                    </div>
+                    {breakdown.length === 0 ? (
+                      <p className="muted" style={{ margin: "8px 0 0" }}>
+                        No numerical figures required arithmetic reconciliation for this claim.
+                      </p>
+                    ) : (
+                      <ul className="proof-math-list">
+                        {breakdown.map((line, idx) => (
+                          <li key={idx}>{line}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {discrepancies.length > 0 && (
+                      <div className="proof-discrepancies">
+                        {discrepancies.map((item, idx) => (
+                          <div className="proof-discrepancy" key={idx}>
+                            <b>{item.code || item.type || "MATH_DISCREPANCY"}</b>
+                            <span>{item.detail || item.breakdown || item.metric}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+          </aside>
+        </div>
+      )}
     </main>
   );
 }

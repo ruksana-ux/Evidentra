@@ -248,13 +248,19 @@ def score_claim_entailment(
     use_llm: bool | None = None,
 ) -> dict[str, Any]:
     """Stage 2: Verify an atomic claim deterministically or with live LLM adjudication."""
+    from app.services.math_verifier import apply_math_cross_check
+
     deterministic = _score_claim_deterministic(claim_text, evidence)
+    verdict = deterministic
     has_real_evidence = any("Demo mode:" not in str(e.get("excerpt", "")) for e in evidence)
     if has_real_evidence and _should_use_llm(use_llm):
         live = _llm_adjudicate(claim_text, evidence)
         if live is not None:
-            return live
-    return deterministic
+            verdict = live
+    # Deterministic numerical/financial cross-check always runs last so
+    # arithmetic mismatches or source-figure contradictions cannot be
+    # overridden by probabilistic adjudication.
+    return apply_math_cross_check(verdict, claim_text, evidence)
 
 
 def verify_evidence(

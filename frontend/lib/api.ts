@@ -1,10 +1,46 @@
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-export async function createResearch(question: string, scope: string) {
+export type PageProofHighlight = {
+  source_id?: string;
+  excerpt?: string;
+  bbox: [number, number, number, number];
+  normalized_bbox?: [number, number, number, number] | null;
+  is_primary?: boolean;
+};
+
+export type PageProofChunk = {
+  source_id?: string;
+  excerpt: string;
+  paragraph_index?: number;
+  chunk_index?: number;
+  char_start?: number;
+  char_end?: number;
+  bbox?: [number, number, number, number] | null;
+  normalized_bbox?: [number, number, number, number] | null;
+  page_width?: number;
+  page_height?: number;
+  is_primary?: boolean;
+};
+
+export type PageProof = {
+  job_id: string;
+  document_id: string;
+  filename: string;
+  page_number: number;
+  page_width: number;
+  page_height: number;
+  image: string;
+  mime_type: string;
+  source_id?: string | null;
+  chunks: PageProofChunk[];
+  highlights: PageProofHighlight[];
+};
+
+export async function createResearch(question: string, scope: string, documentIds: string[] = []) {
   const res = await fetch(`${API}/api/research`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, scope }),
+    body: JSON.stringify({ question, scope, document_ids: documentIds }),
   });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
@@ -22,6 +58,31 @@ export async function approveResearch(id: string, sub_questions: string[]) {
 
 export async function getResearch(id: string) {
   const res = await fetch(`${API}/api/research/${id}`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function uploadDocument(file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API}/api/documents`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function getPageProof(
+  jobId: string,
+  filename: string,
+  pageNumber: number,
+  sourceId?: string
+): Promise<PageProof> {
+  const query = sourceId ? `?source_id=${encodeURIComponent(sourceId)}` : "";
+  const res = await fetch(
+    `${API}/api/jobs/${encodeURIComponent(jobId)}/documents/${encodeURIComponent(filename)}/page/${pageNumber}${query}`
+  );
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }

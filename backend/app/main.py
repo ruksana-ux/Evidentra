@@ -1,9 +1,11 @@
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
+import fitz
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
@@ -22,6 +24,7 @@ from app.services.pdf import extract_pdf
 
 JOBS: dict[str, dict] = {}
 DOCUMENT_STORE: dict[str, list[dict]] = {}
+DOCUMENT_META: dict[str, dict[str, Any]] = {}
 EVENT_OFFSETS: dict[str, int] = {}
 
 
@@ -116,6 +119,7 @@ async def create_research(payload: ResearchCreate):
         "report": None,
         "claims": [],
         "sources": [],
+        "document_ids": [str(doc_id) for doc_id in payload.document_ids],
         "verification_hash": None,
         "verified_at": None,
     }
@@ -235,8 +239,153 @@ async def upload_document(file: UploadFile = File(...)):
                 raise HTTPException(413, "PDF exceeds configured upload limit")
             out.write(chunk)
     DOCUMENT_STORE[doc_id] = extract_pdf(str(destination), filename=file.filename)
+    DOCUMENT_META[doc_id] = {
+        "filename": file.filename,
+        "path": str(destination),
+        "size_bytes": size,
+    }
+    chunks = DOCUMENT_STORE[doc_id]
     return {
         "document_id": doc_id,
         "filename": file.filename,
-        "pages_extracted": len(DOCUMENT_STORE[doc_id]),
+        "pages_extracted": len(chunks),
+        "chunks_extracted": len(chunks),
+        "bbox_extracted": sum(1 for chunk in chunks if chunk.get("bbox")),
+    }
+
+
+def _resolve_document_for_job(
+    job_id: str, filename: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve a citation filename to an uploaded document (prefer job attachments)."""
+    job = JOBS.get(job_id, {})
+    wanted = filename.strip()
+    ordered_ids: list[str] = [str(doc_id) for doc_id in (job.get("document_ids") or [])]
+    for source in job.get("sources") or []:
+        title = str(source.get("title") or "")
+        if source.get("source_type") == "pdf" and title == wanted:
+            for doc_id, meta in DOCUMENT_META.items():
+                if meta.get("filename") == title and doc_id not in ordered_ids:
+                    ordered_ids.append(doc_id)
+    for doc_id in DOCUMENT_META:
+        if doc_id not in ordered_ids:
+            ordered_ids.append(doc_id)
+
+    for doc_id in ordered_ids:
+        meta = DOCUMENT_META.get(doc_id)
+        if meta and meta.get("filename") == wanted:
+            return doc_id, meta
+    for doc_id in ordered_ids:
+        meta = DOCUMENT_META.get(doc_id)
+        if meta and str(meta.get("filename", "")).casefold() == wanted.casefold():
+            return doc_id, meta
+    for doc_id, chunks in DOCUMENT_STORE.items():
+        if chunks and chunks[0].get("title") == wanted:
+            return doc_id, DOCUMENT_META.get(doc_id)
+    return None, None
+
+
+def _proof_bbox(chunk: dict[str, Any], page_width: float, page_height: float):
+    raw_bbox = chunk.get("bbox")
+    if not raw_bbox or len(raw_bbox) != 4:
+        return None, None
+    bbox = [round(float(value), 2) for value in raw_bbox]
+    normalized = chunk.get("normalized_bbox")
+    if not normalized or len(normalized) != 4:
+        if page_width <= 0 or page_height <= 0:
+            normalized = None
+        else:
+            normalized = [
+                round(max(0.0, min(1.0, bbox[0] / page_width)), 6),
+                round(max(0.0, min(1.0, bbox[1] / page_height)), 6),
+                round(max(0.0, min(1.0, bbox[2] / page_width)), 6),
+                round(max(0.0, min(1.0, bbox[3] / page_height)), 6),
+            ]
+    return bbox, normalized
+
+
+@app.get("/api/jobs/{job_id}/documents/{filename}/page/{page_number}")
+async def get_document_page_proof(
+    job_id: str,
+    filename: str,
+    page_number: int,
+    source_id: str | None = Query(default=None),
+):
+    """Render a PDF page as PNG with bbox metadata for visual citation proof."""
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    if page_number < 1:
+        raise HTTPException(400, "page_number must be >= 1")
+
+    doc_id, meta = _resolve_document_for_job(job_id, filename)
+    if not doc_id or not meta or not Path(str(meta.get("path", ""))).exists():
+        raise HTTPException(404, "Document page not found")
+
+    chunks = [
+        chunk
+        for chunk in DOCUMENT_STORE.get(doc_id, [])
+        if int(chunk.get("page_number") or chunk.get("page") or 0) == page_number
+    ]
+
+    doc = fitz.open(str(meta["path"]))
+    try:
+        if page_number > doc.page_count:
+            raise HTTPException(404, "Page number out of range")
+        page = doc[page_number - 1]
+        page_width = round(float(page.rect.width), 2)
+        page_height = round(float(page.rect.height), 2)
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+        png_bytes = pixmap.tobytes("png")
+    finally:
+        doc.close()
+
+    primary = next(
+        (c for c in chunks if source_id and c.get("source_id") == source_id), None
+    )
+    if primary is None and chunks:
+        primary = chunks[0]
+
+    highlights = []
+    chunk_payload = []
+    for chunk in chunks:
+        bbox, normalized_bbox = _proof_bbox(chunk, page_width, page_height)
+        is_primary = primary is not None and chunk.get("source_id") == primary.get("source_id")
+        chunk_payload.append(
+            {
+                "source_id": chunk.get("source_id"),
+                "excerpt": chunk.get("excerpt", ""),
+                "paragraph_index": chunk.get("paragraph_index"),
+                "chunk_index": chunk.get("chunk_index"),
+                "char_start": chunk.get("char_start"),
+                "char_end": chunk.get("char_end"),
+                "bbox": bbox,
+                "normalized_bbox": normalized_bbox,
+                "page_width": chunk.get("page_width", page_width),
+                "page_height": chunk.get("page_height", page_height),
+                "is_primary": is_primary,
+            }
+        )
+        if bbox is not None:
+            highlights.append(
+                {
+                    "source_id": chunk.get("source_id"),
+                    "excerpt": chunk.get("excerpt", ""),
+                    "bbox": bbox,
+                    "normalized_bbox": normalized_bbox,
+                    "is_primary": is_primary,
+                }
+            )
+
+    return {
+        "job_id": job_id,
+        "document_id": doc_id,
+        "filename": meta.get("filename") or filename,
+        "page_number": page_number,
+        "page_width": page_width,
+        "page_height": page_height,
+        "image": "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii"),
+        "mime_type": "image/png",
+        "source_id": (primary or {}).get("source_id") if primary else source_id,
+        "chunks": chunk_payload,
+        "highlights": highlights,
     }

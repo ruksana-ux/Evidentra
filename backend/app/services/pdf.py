@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import re
 from typing import Any
 
@@ -28,13 +29,81 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return [vec.tolist() for vec in vectors]
 
 
+def _clamp_bbox(
+    bbox: list[float] | tuple[float, ...] | fitz.Rect,
+    page_width: float,
+    page_height: float,
+) -> list[float]:
+    """Clamp a raw PDF rectangle to the page and return [x0, y0, x1, y1]."""
+    if isinstance(bbox, fitz.Rect):
+        x0, y0, x1, y1 = bbox.x0, bbox.y0, bbox.x1, bbox.y1
+    else:
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+    x0 = max(0.0, min(x0, page_width))
+    x1 = max(0.0, min(x1, page_width))
+    y0 = max(0.0, min(y0, page_height))
+    y1 = max(0.0, min(y1, page_height))
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+
+
+def _normalize_bbox(
+    bbox: list[float], page_width: float, page_height: float
+) -> list[float]:
+    if page_width <= 0 or page_height <= 0:
+        return [0.0, 0.0, 0.0, 0.0]
+    x0, y0, x1, y1 = bbox
+    return [
+        round(max(0.0, min(1.0, x0 / page_width)), 6),
+        round(max(0.0, min(1.0, y0 / page_height)), 6),
+        round(max(0.0, min(1.0, x1 / page_width)), 6),
+        round(max(0.0, min(1.0, y1 / page_height)), 6),
+    ]
+
+
+def _page_paragraph_blocks(page: fitz.Page) -> list[dict[str, Any]]:
+    """Return ordered text blocks with line-level text and bounding boxes."""
+    page_dict = page.get_text("dict", sort=True)
+    paragraphs: list[dict[str, Any]] = []
+    for block in page_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        lines: list[dict[str, Any]] = []
+        for line in block.get("lines", []):
+            line_text = "".join(
+                str(span.get("text", "")) for span in line.get("spans", [])
+            ).strip()
+            if not line_text:
+                continue
+            line_bbox = fitz.Rect(line.get("bbox", block.get("bbox")))
+            lines.append({"text": line_text, "bbox": line_bbox})
+        if not lines:
+            continue
+        paragraphs.append(
+            {
+                "text": "\n".join(line["text"] for line in lines),
+                "lines": lines,
+                "bbox": fitz.Rect(block.get("bbox", lines[0]["bbox"])),
+            }
+        )
+    return paragraphs
+
+
 def extract_pdf(
     path: str,
     chunk_size: int = 800,
     overlap: int = 100,
     filename: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract PDF chunks with 1-indexed page_number, paragraph_index, and char offsets."""
+    """Extract PDF chunks with page, paragraph, char-offset and bbox metadata.
+
+    Every chunk includes ``bbox`` ([x0, y0, x1, y1] in PDF points),
+    ``normalized_bbox`` (0..1 relative to page dimensions), ``page_width`` and
+    ``page_height`` so the frontend can overlay an exact highlight on the page.
+    """
     doc = fitz.open(path)
     display_name = filename or Path(path).name
     stem = Path(display_name).stem
@@ -43,23 +112,55 @@ def extract_pdf(
 
     try:
         for page_number, page in enumerate(doc, start=1):
-            raw_text = page.get_text("text")
-            if not raw_text or not raw_text.strip():
+            page_width = float(page.rect.width)
+            page_height = float(page.rect.height)
+            blocks = _page_paragraph_blocks(page)
+            if not blocks:
                 continue
 
-            # Split into non-empty paragraphs while preserving exact page character offsets.
-            for para_idx, match in enumerate(re.finditer(r"(?:[^\n]+\n?)+", raw_text)):
-                para_text = match.group(0).strip()
-                if not para_text:
+            page_char_offset = 0
+            for para_idx, block in enumerate(blocks):
+                para_text = block["text"]
+                if not para_text.strip():
                     continue
-                para_start = match.start()
+
+                # Map each line to its character span inside the paragraph so
+                # long paragraphs split into chunks get a tight bounding box.
+                line_spans: list[tuple[int, int, fitz.Rect]] = []
+                cursor = 0
+                for line in block["lines"]:
+                    line_start = cursor
+                    line_end = line_start + len(line["text"])
+                    line_spans.append((line_start, line_end, line["bbox"]))
+                    cursor = line_end + 1  # newline separator
+
                 step = max(1, chunk_size - overlap)
                 local_pos = 0
                 while local_pos < len(para_text):
-                    piece = para_text[local_pos : local_pos + chunk_size].strip()
+                    raw_slice = para_text[local_pos : local_pos + chunk_size]
+                    piece = raw_slice.strip()
                     if piece:
-                        abs_start = para_start + local_pos
+                        leading = len(raw_slice) - len(raw_slice.lstrip())
+                        piece_start = local_pos + leading
+                        piece_end = piece_start + len(piece)
+                        abs_start = page_char_offset + piece_start
                         abs_end = abs_start + len(piece)
+
+                        overlapping = [
+                            rect
+                            for line_start, line_end, rect in line_spans
+                            if line_start < piece_end and line_end > piece_start
+                        ]
+                        if overlapping:
+                            union_rect = fitz.Rect(overlapping[0])
+                            for rect in overlapping[1:]:
+                                union_rect |= rect
+                        else:
+                            union_rect = fitz.Rect(block["bbox"])
+                        bbox = _clamp_bbox(union_rect, page_width, page_height)
+                        normalized_bbox = _normalize_bbox(
+                            bbox, page_width, page_height
+                        )
                         chunks.append(
                             {
                                 "source_id": f"pdf-{stem}-p{page_number}-c{chunk_index}",
@@ -71,6 +172,10 @@ def extract_pdf(
                                 "chunk_index": chunk_index,
                                 "char_start": abs_start,
                                 "char_end": abs_end,
+                                "bbox": bbox,
+                                "normalized_bbox": normalized_bbox,
+                                "page_width": round(page_width, 2),
+                                "page_height": round(page_height, 2),
                                 "citation": f"[{display_name} · Page {page_number}]",
                                 "excerpt": piece[:12000],
                                 "source_type": "pdf",
@@ -80,6 +185,8 @@ def extract_pdf(
                     if local_pos + chunk_size >= len(para_text):
                         break
                     local_pos += step
+
+                page_char_offset += len(para_text) + 1
     finally:
         doc.close()
 
@@ -91,7 +198,7 @@ def _use_pgvector() -> bool:
 
 
 def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]) -> int:
-    """Persist PDF chunks and 384-dim embeddings into pgvector when configured."""
+    """Persist PDF chunks, bbox metadata and 384-dim embeddings into pgvector."""
     if not chunks:
         return 0
     if not _use_pgvector():
@@ -118,10 +225,27 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                     chunk_index integer NOT NULL,
                     char_start integer NOT NULL,
                     char_end integer NOT NULL,
+                    bbox jsonb,
+                    normalized_bbox jsonb,
+                    page_width double precision,
+                    page_height double precision,
                     content text NOT NULL,
                     embedding vector({EMBEDDING_DIM}) NOT NULL
                 );
                 """
+            )
+            # Upgrade existing deployments that predate bbox metadata.
+            cur.execute(
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;"
+            )
+            cur.execute(
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS normalized_bbox jsonb;"
+            )
+            cur.execute(
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_width double precision;"
+            )
+            cur.execute(
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_height double precision;"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_document_chunks_job_id ON document_chunks (job_id);"
@@ -131,8 +255,13 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                     """
                     INSERT INTO document_chunks (
                         job_id, document_id, source_id, filename, page_number,
-                        paragraph_index, chunk_index, char_start, char_end, content, embedding
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        paragraph_index, chunk_index, char_start, char_end,
+                        bbox, normalized_bbox, page_width, page_height,
+                        content, embedding
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s::jsonb, %s::jsonb, %s, %s, %s, %s
+                    )
                     """,
                     (
                         job_id,
@@ -144,6 +273,12 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                         chunk["chunk_index"],
                         chunk["char_start"],
                         chunk["char_end"],
+                        json.dumps(chunk.get("bbox")) if chunk.get("bbox") else None,
+                        json.dumps(chunk.get("normalized_bbox"))
+                        if chunk.get("normalized_bbox")
+                        else None,
+                        chunk.get("page_width"),
+                        chunk.get("page_height"),
                         chunk["excerpt"],
                         vec,
                     ),
@@ -171,10 +306,25 @@ def search_pdf_chunks(
         with psycopg.connect(settings.database_url) as conn:
             register_vector(conn)
             with conn.cursor() as cur:
+                # Ensure bbox metadata columns exist on databases created
+                # before Phase 6 (search can run before any new chunk is indexed).
+                cur.execute(
+                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;"
+                )
+                cur.execute(
+                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS normalized_bbox jsonb;"
+                )
+                cur.execute(
+                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_width double precision;"
+                )
+                cur.execute(
+                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_height double precision;"
+                )
                 cur.execute(
                     """
                     SELECT source_id, filename, page_number, paragraph_index,
                            chunk_index, char_start, char_end, content,
+                           bbox, normalized_bbox, page_width, page_height,
                            (1 - (embedding <=> %s::vector)) +
                            CASE WHEN content ILIKE %s THEN 0.15 ELSE 0.0 END AS score
                     FROM document_chunks
@@ -198,7 +348,11 @@ def search_pdf_chunks(
                 "char_end": row[6],
                 "citation": f"[{row[1]} · Page {row[2]}]",
                 "excerpt": row[7],
-                "score": float(row[8]),
+                "bbox": row[8],
+                "normalized_bbox": row[9],
+                "page_width": row[10],
+                "page_height": row[11],
+                "score": float(row[12]),
                 "source_type": "pdf",
             }
             for row in rows

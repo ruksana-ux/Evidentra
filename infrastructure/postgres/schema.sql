@@ -35,10 +35,18 @@ CREATE TABLE IF NOT EXISTS document_chunks (
   chunk_index integer NOT NULL,
   char_start integer NOT NULL,
   char_end integer NOT NULL,
+  bbox jsonb,
+  normalized_bbox jsonb,
+  page_width double precision,
+  page_height double precision,
   content text NOT NULL,
   embedding vector(384) NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS normalized_bbox jsonb;
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_width double precision;
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_height double precision;
 CREATE INDEX IF NOT EXISTS idx_document_chunks_job_id ON document_chunks (job_id);
 CREATE INDEX IF NOT EXISTS document_chunks_embedding_idx
   ON document_chunks USING hnsw (embedding vector_cosine_ops);

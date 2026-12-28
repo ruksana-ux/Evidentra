@@ -101,11 +101,11 @@ flowchart LR
 
 | Layer | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Frontend** | Next.js 16, React 19, TypeScript | Plan approval editor, live SSE timeline, evidence matrix, report exports |
+| **Frontend** | Next.js 16, React 19, TypeScript | Plan approval editor, live SSE timeline, evidence matrix, Visual Document Proof drawer, PDF upload, report exports |
 | **Backend API** | FastAPI, Uvicorn, Pydantic v2 | Research job lifecycle, plan approval, SSE streaming, export endpoints |
 | **Orchestration** | LangGraph + `AsyncPostgresSaver` | Human-in-the-loop `interrupt()` pause/resume with durable checkpoints |
-| **Retrieval** | Tavily Search, PyMuPDF, `all-MiniLM-L6-v2`, pgvector | Web search + 384-dim PDF chunk indexing and hybrid cosine retrieval |
-| **Verification** | Two-stage deterministic verifier + optional live LLM adjudication | Atomic claim decomposition, entailment scoring, conflict detection |
+| **Retrieval** | Tavily Search, PyMuPDF, `all-MiniLM-L6-v2`, pgvector | Web search + 384-dim PDF chunk indexing, bounding-box metadata, and hybrid cosine retrieval |
+| **Verification** | Two-stage deterministic verifier + AST/Decimal `math_verifier` + optional live LLM adjudication | Atomic claim decomposition, entailment scoring, deterministic financial reconciliation, conflict detection |
 | **Event Streaming** | Upstash Redis Streams (`evidentra:sse:{job_id}`) | Reconnectable SSE replay with in-memory fallback |
 | **Database** | Supabase PostgreSQL + pgvector | Document chunk embeddings and production persistence |
 | **Auth** | Clerk B2B (`CLERK_JWKS_URL`) | JWT verification and multi-tenant organization access |
@@ -143,12 +143,38 @@ The verifier falls back to deterministic scoring if a live provider is unavailab
 
 ---
 
+## 🧮 Deterministic Math Cross-Checker & Visual Document Proof
+
+Two audit-grade differentiators run on top of the standard verification pipeline:
+
+### 1. Deterministic Numerical & Financial Cross-Checker (`math_verifier`)
+
+`backend/app/services/math_verifier.py` never calls `eval()`. It parses arithmetic with a minimal `ast` allow-list (numeric literals, parentheses, unary `+/-`, binary `+ - * /`) and evaluates with `decimal.Decimal` for exact, reproducible results.
+
+- Extracts currencies and percentages across claims and retrieved PDF/web snippets: `₹`, `$`, `Rs.`, `INR`/`USD`, `Cr`/`Crore`, `Lakh`/`Lac`, `M`/Million, `B`/Billion, and `%`/`percent`.
+- Normalizes Indian and Western units deterministically (`₹50 Lakh` = `INR 0.5 Cr` = `INR 5,000,000`) before comparison.
+- Reconciles multi-quarter sums (Q1–Q4), line-item breakdowns, and explicit equations (`₹10 Cr + ₹20 Cr = ₹30 Cr`), both internally and across claim vs. source figures.
+- Runs last inside `verifier_node` (`score_claim_entailment`) so neither deterministic lexical scoring nor live LLM adjudication can override an arithmetic failure. Contradictions force `CONFLICTING` with `detail: "MATH_DISCREPANCY"`, confidence `>= 0.97`, and a human-readable deterministic calculation breakdown in `math_breakdown` / `math_discrepancies`.
+
+Example breakdown: *"Arithmetic discrepancy in [annual_report.pdf · Page 3]: Q1 (₹1 Cr) + Q2 (₹50 Lakh) + Q3 (₹2 Cr) + Q4 (₹50 Lakh) = ₹4 Cr (computed), but reported total is ₹5 Cr; delta -₹1 Cr."*
+
+### 2. Visual PDF Bounding-Box Citations
+
+- `backend/app/services/pdf.py` extracts `bbox: [x0, y0, x1, y1]` (PDF points), `normalized_bbox` (0–1), `page_width`, and `page_height` for every PDF chunk using PyMuPDF (`page.get_text("dict", sort=True)` line/block coordinates), persisting them alongside the chunk in `document_chunks` (with an automatic `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` migration) and in the in-memory fallback.
+- `GET /api/jobs/{job_id}/documents/{filename}/page/{page_number}?source_id=...` renders the exact PDF page to PNG and returns chunk-level bbox metadata plus the rendered page as a data URL.
+- In the Next.js **Evidence Verification Matrix**, PDF citation badges (`[Document.pdf · Page X]`) open a **Visual Document Proof** side-drawer showing the rendered page with a translucent amber bounding-box highlight over the exact matched paragraph, the matched excerpt and bbox coordinates, and the deterministic math reconciliation breakdown/discrepancies.
+- Supporting PDFs can be uploaded directly from the dashboard before starting a research run (`POST /api/documents` -> `document_ids` passed to `POST /api/research`).
+
+---
+
 ## ⚡ Key Features
 
 - 🧭 **Human-in-the-Loop Research Planning**: FastAPI creates research jobs and pauses LangGraph at `interrupt()` so a reviewer can edit and approve the research plan before execution resumes with the same `thread_id`.
 - 🗄️ **Durable LangGraph Checkpointing**: `AsyncPostgresSaver` persists approvals and resumes across restarts when `DATABASE_URL` is configured; `MemorySaver` provides an offline fallback.
 - 🌐 **Web + PDF Evidence Retrieval**: Parallel-ready Tavily web search and PyMuPDF page-offset PDF chunking, with `all-MiniLM-L6-v2` (384-dim) pgvector hybrid retrieval.
 - 🧪 **Two-Stage Claim Verification**: Decomposes evidence into atomic claims, then scores entailment, numeric contradictions, and polarity conflicts as `SUPPORTED`, `CONFLICTING`, or `UNVERIFIED` with confidence scores and rationales.
+- 🧮 **Deterministic Math Verifier**: AST/Decimal financial cross-checker parses `₹`/`$`/`Cr`/`Lakh`/`M`/`B` and percentages, reconciles Q1–Q4, line-item, and explicit-equation arithmetic, and forces `CONFLICTING` with `MATH_DISCREPANCY` plus an exact calculation breakdown when numbers fail.
+- 📐 **Visual PDF Bounding-Box Citations**: Every PDF chunk stores `[x0, y0, x1, y1]` bbox, normalized coordinates, and page dimensions; clicking a `[Document.pdf · Page X]` badge opens a Visual Document Proof drawer with an amber highlight overlay and the math reconciliation trail.
 - 🔁 **Bounded Critic Loop**: A critic reviews verification gaps and triggers at most one targeted follow-up retrieval loop (`max_critic_loops=1`) before synthesis.
 - 🔐 **SHA-256 Provenance**: Computes a canonical tamper-evident hash over `(job_id, thread_id, sorted claims, verdicts, citations)` plus a UTC verification timestamp.
 - 📡 **Reconnectable SSE Event Broker**: Upstash Redis Streams under `evidentra:sse:{job_id}` publish and replay events, with an automatic in-memory fallback for local development.
@@ -266,7 +292,7 @@ See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and [`render.yaml`](render.yaml) 
 ## 🧾 Evidence Policy
 
 - `SUPPORTED`: at least one cited source directly supports the claim.
-- `CONFLICTING`: retrieved sources materially disagree.
+- `CONFLICTING`: retrieved sources materially disagree, or the deterministic math verifier finds an arithmetic mismatch or source-figure contradiction (`detail: "MATH_DISCREPANCY"`).
 - `UNVERIFIED`: available evidence does not establish the claim.
 
 These labels are triage signals. They do not replace expert review. Replace the deterministic verifier with stronger entailment checks and human QA before high-stakes use.

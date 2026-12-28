@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -32,3 +32,7 @@ class Claim(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     rationale: str = ""
     explanation: str = ""
+    detail: str | None = None
+    math_verification: dict[str, Any] | None = None
+    math_breakdown: list[str] = []
+    math_discrepancies: list[dict[str, Any]] = []

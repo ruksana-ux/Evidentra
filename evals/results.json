@@ -147,7 +147,7 @@
       "id": "CON-03",
       "expected": "CONFLICTING",
       "predicted": "CONFLICTING",
-      "confidence": 0.85,
+      "confidence": 0.97,
       "pass": true
     },
     {
@@ -168,7 +168,7 @@
       "id": "CON-06",
       "expected": "CONFLICTING",
       "predicted": "CONFLICTING",
-      "confidence": 0.85,
+      "confidence": 0.97,
       "pass": true
     },
     {
@@ -189,14 +189,14 @@
       "id": "CON-09",
       "expected": "CONFLICTING",
       "predicted": "CONFLICTING",
-      "confidence": 0.85,
+      "confidence": 0.97,
       "pass": true
     },
     {
       "id": "CON-10",
       "expected": "CONFLICTING",
       "predicted": "CONFLICTING",
-      "confidence": 0.85,
+      "confidence": 0.97,
       "pass": true
     },
     {
