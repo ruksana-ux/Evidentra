@@ -1,8 +1,19 @@
+import contextvars
 import json
 import re
+import time
 from typing import Any
 
 _VERDICT_CLASSES = {"SUPPORTED", "CONFLICTING", "UNVERIFIED"}
+
+# Once a live provider times out or errors during one verification pass, skip
+# further LLM adjudication calls and use deterministic scoring immediately.
+_LLM_CIRCUIT_OPEN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "evidentra_llm_circuit_open", default=False
+)
+_LLM_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "evidentra_llm_deadline", default=None
+)
 
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
@@ -166,21 +177,33 @@ def _should_use_llm(use_llm: bool | None) -> bool:
 
 
 def _llm_adjudicate(
-    claim_text: str, evidence: list[dict[str, Any]]
+    claim_text: str,
+    evidence: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Optional live LLM adjudication with validated JSON output; returns None on any failure."""
-    try:
-        from app.services.llm import (
-            extract_llm_text,
-            get_chat_model,
-            invoke_with_timeout,
-        )
+    """Optional live LLM adjudication bounded by a strict 15s timeout.
 
-        model = get_chat_model()
+    Returns None on any timeout, 429 rate-limit error, network failure, or
+    malformed payload so verification falls back to deterministic scoring.
+    """
+    if _LLM_CIRCUIT_OPEN.get():
+        return None
+    try:
+        from app.services import llm as llm_module
+
+        timeout = llm_module.node_llm_timeout()
+        model = llm_module.get_chat_model()
     except Exception:
+        _LLM_CIRCUIT_OPEN.set(True)
         return None
     if model is None:
         return None
+    llm_deadline = _LLM_DEADLINE.get()
+    if llm_deadline is not None:
+        remaining = float(llm_deadline) - time.monotonic()
+        if remaining <= 0.05:
+            _LLM_CIRCUIT_OPEN.set(True)
+            return None
+        timeout = min(timeout, remaining)
 
     evidence_lines = []
     for idx, item in enumerate(evidence, 1):
@@ -200,10 +223,10 @@ def _llm_adjudicate(
     )
 
     try:
-        # Strict 25s asyncio.wait_for timeout; timeouts, 429s and network
+        # Strict 15s asyncio.wait_for timeout; timeouts, 429s and network
         # failures fall back to the deterministic verdict below.
-        response = invoke_with_timeout(model, prompt)
-        text = extract_llm_text(response)
+        response = llm_module.invoke_with_timeout(model, prompt, timeout=timeout)
+        text = llm_module.extract_llm_text(response)
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1:
@@ -239,6 +262,7 @@ def _llm_adjudicate(
             "explanation": rationale,
         }
     except Exception:
+        _LLM_CIRCUIT_OPEN.set(True)
         return None
 
 
@@ -246,6 +270,8 @@ def score_claim_entailment(
     claim_text: str,
     evidence: list[dict[str, Any]],
     use_llm: bool | None = None,
+    llm_deadline: float | None = None,
+    _manage_circuit: bool = True,
 ) -> dict[str, Any]:
     """Stage 2: Verify an atomic claim deterministically or with live LLM adjudication."""
     from app.services.math_verifier import apply_math_cross_check
@@ -254,9 +280,17 @@ def score_claim_entailment(
     verdict = deterministic
     has_real_evidence = any("Demo mode:" not in str(e.get("excerpt", "")) for e in evidence)
     if has_real_evidence and _should_use_llm(use_llm):
-        live = _llm_adjudicate(claim_text, evidence)
-        if live is not None:
-            verdict = live
+        circuit_token = _LLM_CIRCUIT_OPEN.set(False) if _manage_circuit else None
+        deadline_token = _LLM_DEADLINE.set(llm_deadline) if _manage_circuit else None
+        try:
+            live = _llm_adjudicate(claim_text, evidence)
+            if live is not None:
+                verdict = live
+        finally:
+            if circuit_token is not None:
+                _LLM_CIRCUIT_OPEN.reset(circuit_token)
+            if deadline_token is not None:
+                _LLM_DEADLINE.reset(deadline_token)
     # Deterministic numerical/financial cross-check always runs last so
     # arithmetic mismatches or source-figure contradictions cannot be
     # overridden by probabilistic adjudication.
@@ -264,7 +298,9 @@ def score_claim_entailment(
 
 
 def verify_evidence(
-    evidence: list[dict[str, Any]], use_llm: bool | None = None
+    evidence: list[dict[str, Any]],
+    use_llm: bool | None = None,
+    llm_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run two-stage decomposition + entailment verification over retrieved evidence."""
     atomic_claims = decompose_findings(evidence)
@@ -281,4 +317,18 @@ def verify_evidence(
                 "explanation": "The system is in demo mode or the available sources did not provide supporting evidence.",
             }
         ]
-    return [score_claim_entailment(claim, evidence, use_llm=use_llm) for claim in atomic_claims]
+    circuit_token = _LLM_CIRCUIT_OPEN.set(False)
+    deadline_token = _LLM_DEADLINE.set(llm_deadline)
+    try:
+        return [
+            score_claim_entailment(
+                claim,
+                evidence,
+                use_llm=use_llm,
+                _manage_circuit=False,
+            )
+            for claim in atomic_claims
+        ]
+    finally:
+        _LLM_CIRCUIT_OPEN.reset(circuit_token)
+        _LLM_DEADLINE.reset(deadline_token)

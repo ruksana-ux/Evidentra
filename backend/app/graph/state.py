@@ -8,6 +8,9 @@ class ResearchState(TypedDict):
     scope: str
     target_language: NotRequired[str]
     document_ids: NotRequired[list[str]]
+    # Monotonic deadline (seconds) shared by post-approval nodes so a stalled
+    # provider cannot push the whole run past the 20s completion budget.
+    post_approval_deadline: NotRequired[float]
     plan: NotRequired[list[str]]
     constraints: NotRequired[list[str]]
     approved: NotRequired[bool]

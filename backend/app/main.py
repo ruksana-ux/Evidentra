@@ -91,16 +91,35 @@ async def run_graph(job_id: str, initial=None, command=None):
         if job.get("status") == "cancelled":
             return
 
-        all_events = result.get("events", [])
+        result_data = result if isinstance(result, dict) else {}
+        all_events = result_data.get("events", [])
         offset = EVENT_OFFSETS.get(job_id, 0)
-        for event in all_events[offset:]:
-            await event_broker.publish(job_id, event)
+        pending_events = list(all_events[offset:])
         EVENT_OFFSETS[job_id] = len(all_events)
 
-        snapshot = await active_graph.aget_state(config)
-        if snapshot and snapshot.next:
+        # A stalled Postgres checkpoint read must never block completion; the
+        # in-memory graph result already carries the full report and claims.
+        snapshot = None
+        try:
+            snapshot = await asyncio.wait_for(
+                active_graph.aget_state(config), timeout=3.0
+            )
+        except Exception:
+            snapshot = None
+
+        awaiting_approval = bool(snapshot and snapshot.next)
+        if snapshot is None and not result_data.get("report"):
+            if result_data.get("approved") is not False:
+                awaiting_approval = True
+
+        if awaiting_approval:
             job["status"] = "awaiting_approval"
-            job["plan"] = snapshot.values.get("plan", [])
+            if snapshot is not None:
+                job["plan"] = snapshot.values.get("plan", [])
+            else:
+                job["plan"] = result_data.get("plan", [])
+            for event in pending_events:
+                await event_broker.publish(job_id, event)
             await event_broker.publish(
                 job_id,
                 {
@@ -109,32 +128,54 @@ async def run_graph(job_id: str, initial=None, command=None):
                     "message": "Review and approve the research plan",
                 },
             )
-        else:
-            if job.get("status") == "cancelled":
-                return
-            job["status"] = "completed" if result.get("report") else "cancelled"
-            job["report"] = result.get("report")
-            job["executive_summary"] = result.get("executive_summary", "")
-            job["target_language"] = result.get("target_language", job.get("target_language", DEFAULT_LANGUAGE))
-            job["language_label"] = language_label(job["target_language"])
-            job["claims"] = result.get("claims", [])
-            job["sources"] = result.get("web_evidence", []) + result.get("pdf_evidence", [])
-            job["critique"] = result.get("critique", "")
-            job["verification_hash"] = result.get("verification_hash")
-            job["verified_at"] = result.get("verified_at")
-            # Canonical snapshot used as the translation source; translated
-            # views never overwrite these fields or the SHA-256 hash.
-            job["original_report"] = result.get("report")
-            job["original_claims"] = copy.deepcopy(result.get("claims", []))
-            job["original_executive_summary"] = result.get("executive_summary", "")
+            return
+
+        if job.get("status") == "cancelled":
+            return
+        job["status"] = "completed" if result_data.get("report") else "cancelled"
+        job["report"] = result_data.get("report")
+        job["executive_summary"] = result_data.get("executive_summary", "")
+        job["target_language"] = result_data.get(
+            "target_language", job.get("target_language", DEFAULT_LANGUAGE)
+        )
+        job["language_label"] = language_label(job["target_language"])
+        job["claims"] = result_data.get("claims", [])
+        job["sources"] = result_data.get("web_evidence", []) + result_data.get("pdf_evidence", [])
+        job["critique"] = result_data.get("critique", "")
+        job["verification_hash"] = result_data.get("verification_hash")
+        job["verified_at"] = result_data.get("verified_at")
+        # Canonical snapshot used as the translation source; translated
+        # views never overwrite these fields or the SHA-256 hash.
+        job["original_report"] = result_data.get("report")
+        job["original_claims"] = copy.deepcopy(result_data.get("claims", []))
+        job["original_executive_summary"] = result_data.get("executive_summary", "")
+
+        # Job status/report/claims are persisted before event delivery so
+        # GET /api/jobs/{job_id} polling sees completion immediately.
+        for event in pending_events:
+            await event_broker.publish(job_id, event)
+        await event_broker.publish(
+            job_id,
+            {
+                "type": "result",
+                "status": job["status"],
+                "message": "Workflow finished",
+                "report": job.get("report"),
+                "claims": job.get("claims", []),
+                "verification_hash": job.get("verification_hash"),
+            },
+        )
+        if job["status"] == "completed":
             await event_broker.publish(
                 job_id,
                 {
-                    "type": "result",
-                    "status": job["status"],
-                    "message": "Workflow finished",
+                    "type": "status",
+                    "status": "completed",
+                    "message": "Report completed and verified",
                     "report": job.get("report"),
+                    "claims": job.get("claims", []),
                     "verification_hash": job.get("verification_hash"),
+                    "verified_at": job.get("verified_at"),
                 },
             )
     except asyncio.CancelledError:

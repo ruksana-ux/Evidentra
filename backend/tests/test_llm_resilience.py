@@ -1,4 +1,5 @@
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -135,6 +136,46 @@ def test_synthesizer_falls_back_deterministically_on_timeout(monkeypatch):
     assert "too late" not in out["report"]
     assert len(out["verification_hash"]) == 64
     assert out["events"][0]["status"] == "completed"
+
+
+def test_node_llm_timeout_is_strict_15_seconds():
+    assert llm_module.NODE_LLM_TIMEOUT_SECONDS == 15.0
+    assert llm_module.node_llm_timeout() == 15.0
+
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "error"])
+def test_synthesizer_completes_with_valid_sha256_on_llm_timeout_or_error(
+    monkeypatch, failure_mode
+):
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "gem-test-key")
+    monkeypatch.setattr(llm_module, "NODE_LLM_TIMEOUT_SECONDS", 0.05)
+
+    class FailingModel:
+        async def ainvoke(self, _prompt):
+            if failure_mode == "timeout":
+                await asyncio.sleep(5)
+                return SimpleNamespace(content="too late")
+            raise RuntimeError("429 Too Many Requests: Gemini quota exceeded")
+
+    monkeypatch.setattr(llm_module, "get_chat_model", lambda: FailingModel())
+    out = synthesizer_node(_state())
+
+    assert re.fullmatch(r"[0-9a-f]{64}", out["verification_hash"])
+    assert out["report"].startswith("# Research report")
+    assert "## Executive summary" in out["report"]
+    assert "## Findings and evidence status" in out["report"]
+    assert "EMD is INR 2,00,000." in out["report"]
+    assert "[tender.pdf · Page 1]" in out["report"]
+    assert out["executive_summary"]
+    assert out["events"] == [
+        {
+            "type": "node",
+            "node": "synthesizer",
+            "status": "completed",
+            "message": "Report assembled",
+        }
+    ]
 
 
 def test_synthesizer_uses_llm_summary_when_provider_succeeds(monkeypatch):

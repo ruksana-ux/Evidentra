@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 
 from app.services.languages import (
@@ -83,16 +84,22 @@ def pdf_researcher_node(state):
 def verifier_node(state):
     evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
     target_claim = state.get("target_claim") or state.get("claim_text") or state.get("claim")
+    llm_deadline = state.get("post_approval_deadline")
     if target_claim:
         claims = [
             score_claim_entailment(
                 str(target_claim),
                 evidence,
                 use_llm=state.get("use_llm"),
+                llm_deadline=llm_deadline,
             )
         ]
     else:
-        claims = verify_evidence(evidence, use_llm=state.get("use_llm"))
+        claims = verify_evidence(
+            evidence,
+            use_llm=state.get("use_llm"),
+            llm_deadline=llm_deadline,
+        )
     return {
         "claims": claims,
         "events": [
@@ -233,23 +240,47 @@ def _synthesis_prompt(state, claims, evidence) -> str:
     )
 
 
+def _synthesis_timeout(state) -> float:
+    """Return the strict 15s synthesis timeout capped by the job's remaining budget."""
+    from app.services.llm import node_llm_timeout
+
+    timeout = node_llm_timeout()
+    deadline = state.get("post_approval_deadline")
+    if isinstance(deadline, (int, float)):
+        remaining = float(deadline) - time.monotonic()
+        if remaining <= 0.05:
+            return 0.0
+        timeout = min(timeout, remaining)
+    return timeout
+
+
 def _llm_executive_summary(state, claims, evidence) -> str:
-    """Optional LLM executive summary bounded by the strict 25s LLM timeout.
+    """Optional LLM executive summary bounded by a strict 15s wait_for timeout.
 
     Any timeout, 429 rate-limit error, network error, or malformed response
     returns an empty string so synthesizer_node falls back deterministically.
     """
     try:
-        from app.services.llm import extract_llm_text, get_chat_model, invoke_with_timeout
+        from app.services import llm as llm_module
+    except Exception:
+        return ""
 
-        model = get_chat_model()
+    timeout = _synthesis_timeout(state)
+    if timeout <= 0.05:
+        return ""
+    try:
+        model = llm_module.get_chat_model()
     except Exception:
         return ""
     if model is None:
         return ""
     try:
-        response = invoke_with_timeout(model, _synthesis_prompt(state, claims, evidence))
-        summary = extract_llm_text(response)
+        response = llm_module.invoke_with_timeout(
+            model,
+            _synthesis_prompt(state, claims, evidence),
+            timeout=timeout,
+        )
+        summary = llm_module.extract_llm_text(response)
     except Exception:
         return ""
     return summary[:4000]
@@ -297,17 +328,11 @@ def build_report_markdown(
     return "\n\n".join(lines)
 
 
-def synthesizer_node(state):
-    claims = state.get("claims", [])
-    evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
+def _assemble_synthesis(state, claims, evidence, summary: str, target_language: str) -> dict:
     citations = [format_citation(item) for item in evidence]
     verified_at = datetime.now(timezone.utc).isoformat()
     job_id = state.get("research_id", "")
     verification_hash = compute_verification_hash(job_id, job_id, claims, citations)
-    target_language = normalize_language_code(state.get("target_language")) or DEFAULT_LANGUAGE
-
-    default_summary = offline_summary(target_language)
-    summary = _llm_executive_summary(state, claims, evidence) or default_summary
     report = build_report_markdown(
         question=state.get("question", ""),
         scope=state.get("scope", "Not specified"),
@@ -333,3 +358,31 @@ def synthesizer_node(state):
             }
         ],
     }
+
+
+def build_deterministic_synthesis(state) -> dict:
+    """Build the complete report + SHA-256 hash without any external calls."""
+    claims = list(state.get("claims", []) or [])
+    evidence = list(state.get("web_evidence", []) or []) + list(state.get("pdf_evidence", []) or [])
+    target_language = normalize_language_code(state.get("target_language")) or DEFAULT_LANGUAGE
+    return _assemble_synthesis(
+        state,
+        claims,
+        evidence,
+        offline_summary(target_language),
+        target_language,
+    )
+
+
+def synthesizer_node(state):
+    target_language = normalize_language_code(state.get("target_language")) or DEFAULT_LANGUAGE
+    try:
+        claims = list(state.get("claims", []) or [])
+        evidence = list(state.get("web_evidence", []) or []) + list(state.get("pdf_evidence", []) or [])
+        default_summary = offline_summary(target_language)
+        summary = _llm_executive_summary(state, claims, evidence) or default_summary
+        return _assemble_synthesis(state, claims, evidence, summary, target_language)
+    except Exception:
+        # Any unexpected provider/runtime failure still produces a complete,
+        # deterministic report with a valid SHA-256 provenance hash.
+        return build_deterministic_synthesis(state)

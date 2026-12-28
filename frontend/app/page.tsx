@@ -91,6 +91,12 @@ const WORKFLOW_DEFINITION = [
   { key: "synthesizer", label: "SHA-256 Synthesizer", detail: "Report + provenance" },
 ];
 
+// Polling safety net: alongside SSE, poll GET /api/jobs/{job_id} every 2s while
+// the job is in flight so a missed terminal SSE packet can never leave the UI
+// stuck on "06 SHA-256 Synthesizer".
+const STATUS_POLL_INTERVAL_MS = 2000;
+const IN_FLIGHT_STATUSES = ["planning", "running", "verifying", "synthesizing"];
+
 function quotaStorageKey(date = new Date()) {
   return `evidentra:quota:${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
@@ -132,6 +138,10 @@ function statusLabel(status: string) {
       return "Awaiting approval";
     case "running":
       return "Agents running";
+    case "verifying":
+      return "Verifying claims";
+    case "synthesizing":
+      return "Synthesizing report";
     case "completed":
       return "Completed";
     case "failed":
@@ -228,7 +238,7 @@ function deriveWorkflowStages(
     active = 6;
   } else if (status === "failed" || status === "cancelled") {
     active = -1;
-  } else if (status === "running") {
+  } else if (status === "running" || status === "verifying" || status === "synthesizing") {
     completed.add(0);
     completed.add(1);
     // Backend publishes graph events when the run finishes; simulate the active
@@ -720,6 +730,50 @@ export default function Home() {
     };
   }, [jobId]);
 
+  // 2-second status polling safety net alongside SSE. If the backend marks the
+  // job completed but the terminal SSE packet was missed, this immediately
+  // unlocks the matrix, SHA-256 hash, translator controls and exports.
+  useEffect(() => {
+    if (!jobId || !IN_FLIGHT_STATUSES.includes(status)) return;
+    let alive = true;
+    let terminal = false;
+
+    const pollStatus = async () => {
+      if (!alive || terminal) return;
+      try {
+        const d = await getResearch(jobId);
+        if (!alive || terminal) return;
+        if (d.status) setStatus(d.status);
+        if (Array.isArray(d.plan)) setPlan(d.plan);
+        if (typeof d.report === "string" && d.report) setReport(d.report);
+        if (Array.isArray(d.claims)) setClaims(d.claims);
+        if (Array.isArray(d.sources)) setSources(d.sources);
+        if (d.verification_hash) setVerificationHash(d.verification_hash);
+        if (["completed", "failed", "cancelled"].includes(d.status)) {
+          terminal = true;
+          setBusy(false);
+          if (d.status === "completed") {
+            const completedLanguage = d.target_language || "en";
+            setReportLanguage(completedLanguage);
+            setTranslateTo(completedLanguage);
+            markReportUsed(jobId);
+          }
+        }
+      } catch {
+        // SSE remains primary; the next 2s tick retries automatically.
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollStatus();
+    }, STATUS_POLL_INTERVAL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, status]);
+
   async function approve() {
     try {
       setBusy(true);
@@ -854,7 +908,8 @@ export default function Home() {
   const conflictingCount = claims.filter((claim) => claim.status === "CONFLICTING").length;
   const unverifiedCount = claims.filter((claim) => claim.status === "UNVERIFIED").length;
   const isJobActive =
-    Boolean(jobId) && ["planning", "awaiting_approval", "running"].includes(status);
+    Boolean(jobId) &&
+    ["planning", "awaiting_approval", "running", "verifying", "synthesizing"].includes(status);
 
   return (
     <>

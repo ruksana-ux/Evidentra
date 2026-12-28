@@ -12,6 +12,16 @@ from app.core.config import settings
 # repeated free-tier 429 responses.
 LLM_TIMEOUT_SECONDS = 25.0
 
+# Strict ceiling for post-approval graph nodes (verifier adjudication and the
+# SHA-256 synthesizer). A stalled Gemini/OpenAI/Groq call must never block the
+# final report stage past this bound.
+NODE_LLM_TIMEOUT_SECONDS = 15.0
+
+
+def node_llm_timeout() -> float:
+    """Return the strict 15s post-approval LLM timeout (respecting lower overrides)."""
+    return min(NODE_LLM_TIMEOUT_SECONDS, LLM_TIMEOUT_SECONDS)
+
 
 def get_chat_model():
     """Return a configured chat model for openai, gemini, or groq, or None in demo mode."""

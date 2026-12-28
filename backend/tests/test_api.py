@@ -103,6 +103,7 @@ def test_research_lifecycle_and_sse_event_ordering():
                 ("node", "critic"),
                 ("node", "synthesizer"),
                 ("result", "completed"),
+                ("status", "completed"),
             ]
             assert len(completed_job["verification_hash"]) == 64
 
@@ -196,6 +197,74 @@ def test_upload_pdf_and_run_research_with_document(tmp_path, monkeypatch):
             assert alias_sse.status_code == 200
             assert "event: done" in alias_sse.text
             assert "synthesizer" in alias_sse.text
+
+    asyncio.run(_run())
+
+
+def test_completed_event_published_to_memory_and_redis(monkeypatch):
+    from app.services.events import stream_key
+
+    fake_streams: dict[str, list[tuple[str, dict]]] = {}
+
+    class FakeRedis:
+        async def xadd(self, key: str, fields: dict):
+            entries = fake_streams.setdefault(key, [])
+            entry_id = f"{len(entries) + 1}-0"
+            entries.append((entry_id, fields))
+            return entry_id
+
+        async def xrange(self, key: str, min: str = "-", max: str = "+"):
+            return list(fake_streams.get(key, []))
+
+        async def xread(self, streams: dict, block: int = 0, count: int = 10):
+            return []
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(settings, "redis_url", "rediss://default:token@upstate.example:6379")
+    monkeypatch.setattr(event_broker, "_redis", FakeRedis())
+    monkeypatch.setattr(event_broker, "_redis_retry_after", 0.0)
+
+    async def _run():
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            create_resp = await client.post(
+                "/api/research",
+                json={
+                    "question": "Analyze eligibility, deadlines, and financial thresholds in this tender.",
+                    "scope": "India",
+                },
+            )
+            job_id = create_resp.json()["research_id"]
+            await _wait_for_status(client, job_id, "awaiting_approval")
+            approve = await client.post(
+                f"/api/research/{job_id}/approve",
+                json={"approved": True, "sub_questions": ["Check EMD"], "constraints": []},
+            )
+            assert approve.status_code == 200
+            completed = await _wait_for_status(client, job_id, "completed")
+            assert "# Research report" in completed["report"]
+            assert len(completed["verification_hash"]) == 64
+            assert completed["verification_hash"] in completed["report"]
+            assert completed["claims"]
+
+            memory_events = event_broker._events.get(job_id, [])
+            assert any(
+                ev.get("type") == "status"
+                and ev.get("status") == "completed"
+                and ev.get("report") == completed["report"]
+                for ev in memory_events
+            )
+
+            redis_entries = fake_streams.get(stream_key(job_id), [])
+            redis_events = [json.loads(fields["data"]) for _, fields in redis_entries]
+            assert any(
+                ev.get("type") == "status"
+                and ev.get("status") == "completed"
+                and ev.get("verification_hash") == completed["verification_hash"]
+                for ev in redis_events
+            )
 
     asyncio.run(_run())
 
