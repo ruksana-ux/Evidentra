@@ -459,7 +459,8 @@ h3 {
 .btn,
 .btn-primary,
 .btn-secondary,
-.btn-share {
+.btn-share,
+.btn-danger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -487,7 +488,8 @@ h3 {
 }
 
 .btn:disabled,
-.btn-primary:disabled {
+.btn-primary:disabled,
+.btn-danger:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -518,6 +520,22 @@ h3 {
 .btn-share:hover {
   transform: translateY(-1px);
   box-shadow: 0 14px 30px rgba(5, 150, 105, 0.3);
+}
+
+.btn-danger {
+  background: rgba(244, 63, 94, 0.12);
+  border: 1px solid rgba(251, 113, 133, 0.55);
+  color: #fecdd3;
+  padding: 11px 14px;
+  font-size: 13px;
+  box-shadow: 0 10px 24px rgba(190, 18, 60, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.btn-danger:hover:not(:disabled) {
+  transform: translateY(-1px);
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(251, 113, 133, 0.85);
+  box-shadow: 0 12px 28px rgba(190, 18, 60, 0.26);
 }
 
 .btn-compact {

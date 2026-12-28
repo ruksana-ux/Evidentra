@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
   API,
   approveResearch,
+  cancelResearch,
   createResearch,
   getExportUrl,
   getPageProof,
@@ -320,6 +321,14 @@ function ArrowIcon() {
   );
 }
 
+function StopIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="currentColor">
+      <rect x="6.5" y="6.5" width="11" height="11" rx="2" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [question, setQuestion] = useState(
     "Analyse the eligibility, financial requirements, deadlines and risks in this tender. Identify what needs independent verification."
@@ -348,6 +357,7 @@ export default function Home() {
   const [proofError, setProofError] = useState("");
   const [quotaUsed, setQuotaUsed] = useState(0);
   const [simulatedStage, setSimulatedStage] = useState(2);
+  const [cancelling, setCancelling] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const countedJobsRef = useRef<Set<string>>(new Set());
   const viewOnlyJobRef = useRef<string | null>(null);
@@ -656,6 +666,21 @@ export default function Home() {
     }
   }
 
+  async function cancelRun() {
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    setError("");
+    try {
+      await cancelResearch(jobId);
+      setStatus("cancelled");
+      setBusy(false);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   async function copyHash() {
     if (!verificationHash) return;
     try {
@@ -682,6 +707,8 @@ export default function Home() {
   const supportedCount = claims.filter((claim) => claim.status === "SUPPORTED").length;
   const conflictingCount = claims.filter((claim) => claim.status === "CONFLICTING").length;
   const unverifiedCount = claims.filter((claim) => claim.status === "UNVERIFIED").length;
+  const isJobActive =
+    Boolean(jobId) && ["planning", "awaiting_approval", "running"].includes(status);
 
   return (
     <>
@@ -791,6 +818,17 @@ export default function Home() {
                   {busy ? "Research running…" : "Start autonomous research"}
                   {!busy && <ArrowIcon />}
                 </button>
+                {isJobActive && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={cancelRun}
+                    disabled={cancelling}
+                  >
+                    <StopIcon />
+                    {cancelling ? "Cancelling…" : "Stop / Cancel Run"}
+                  </button>
+                )}
                 {jobId && (
                   <span className="job-id-chip" title={jobId}>
                     Job <b>{jobId.slice(0, 8)}</b>

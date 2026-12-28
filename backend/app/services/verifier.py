@@ -170,7 +170,11 @@ def _llm_adjudicate(
 ) -> dict[str, Any] | None:
     """Optional live LLM adjudication with validated JSON output; returns None on any failure."""
     try:
-        from app.services.llm import get_chat_model
+        from app.services.llm import (
+            extract_llm_text,
+            get_chat_model,
+            invoke_with_timeout,
+        )
 
         model = get_chat_model()
     except Exception:
@@ -196,14 +200,10 @@ def _llm_adjudicate(
     )
 
     try:
-        response = model.invoke(prompt)
-        raw = getattr(response, "content", response)
-        if isinstance(raw, list):
-            raw = "".join(
-                str(part.get("text", part)) if isinstance(part, dict) else str(part)
-                for part in raw
-            )
-        text = str(raw).strip()
+        # Strict 25s asyncio.wait_for timeout; timeouts, 429s and network
+        # failures fall back to the deterministic verdict below.
+        response = invoke_with_timeout(model, prompt)
+        text = extract_llm_text(response)
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1:

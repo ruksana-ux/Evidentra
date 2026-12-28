@@ -14,7 +14,7 @@ from langgraph.types import Command
 from app.core.config import settings
 import app.graph.workflow as workflow_module
 from app.schemas.research import PlanApproval, ResearchCreate
-from app.services.events import event_broker
+from app.services.events import TERMINAL_STATUSES, event_broker
 from app.services.export import (
     render_json_audit_trail,
     render_markdown_report,
@@ -23,9 +23,22 @@ from app.services.export import (
 from app.services.pdf import extract_pdf
 
 JOBS: dict[str, dict] = {}
+JOB_TASKS: dict[str, asyncio.Task] = {}
 DOCUMENT_STORE: dict[str, list[dict]] = {}
 DOCUMENT_META: dict[str, dict[str, Any]] = {}
 EVENT_OFFSETS: dict[str, int] = {}
+
+
+def _start_job_task(job_id: str, coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    JOB_TASKS[job_id] = task
+
+    def _cleanup(done: asyncio.Task, jid: str = job_id) -> None:
+        if JOB_TASKS.get(jid) is done:
+            JOB_TASKS.pop(jid, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 @asynccontextmanager
@@ -63,6 +76,9 @@ async def run_graph(job_id: str, initial=None, command=None):
         else:
             result = await active_graph.ainvoke(initial, config=config)
 
+        if job.get("status") == "cancelled":
+            return
+
         all_events = result.get("events", [])
         offset = EVENT_OFFSETS.get(job_id, 0)
         for event in all_events[offset:]:
@@ -82,6 +98,8 @@ async def run_graph(job_id: str, initial=None, command=None):
                 },
             )
         else:
+            if job.get("status") == "cancelled":
+                return
             job["status"] = "completed" if result.get("report") else "cancelled"
             job["report"] = result.get("report")
             job["claims"] = result.get("claims", [])
@@ -98,9 +116,18 @@ async def run_graph(job_id: str, initial=None, command=None):
                     "verification_hash": job.get("verification_hash"),
                 },
             )
+    except asyncio.CancelledError:
+        if job.get("status") not in {"completed", "failed"}:
+            job["status"] = "cancelled"
+        raise
     except Exception as exc:
+        if job.get("status") == "cancelled":
+            return
         job["status"] = "failed"
-        await event_broker.publish(job_id, {"type": "error", "message": str(exc)})
+        await event_broker.publish(
+            job_id,
+            {"type": "error", "status": "failed", "message": str(exc)},
+        )
 
 
 @app.get("/health")
@@ -131,7 +158,7 @@ async def create_research(payload: ResearchCreate):
         "scope": payload.scope,
         "document_ids": payload.document_ids,
     }
-    asyncio.create_task(run_graph(job_id, initial=initial))
+    _start_job_task(job_id, run_graph(job_id, initial=initial))
     return {
         "research_id": job_id,
         "status": "planning",
@@ -161,7 +188,8 @@ async def approve_plan(job_id: str, payload: PlanApproval):
         )
         return {"status": "cancelled"}
     JOBS[job_id]["status"] = "running"
-    asyncio.create_task(
+    _start_job_task(
+        job_id,
         run_graph(
             job_id,
             command=Command(
@@ -171,9 +199,28 @@ async def approve_plan(job_id: str, payload: PlanApproval):
                     "constraints": payload.constraints,
                 }
             ),
-        )
+        ),
     )
     return {"status": "running"}
+
+
+@app.post("/api/research/{job_id}/cancel")
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_research(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    job = JOBS[job_id]
+    if job["status"] in TERMINAL_STATUSES:
+        return {"status": job["status"], "job_id": job_id}
+    job["status"] = "cancelled"
+    task = JOB_TASKS.pop(job_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+    await event_broker.publish(
+        job_id,
+        {"type": "status", "status": "cancelled", "message": "Run cancelled by user"},
+    )
+    return {"status": "cancelled", "job_id": job_id}
 
 
 @app.get("/api/research/{job_id}/events")

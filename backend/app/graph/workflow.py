@@ -1,3 +1,5 @@
+import asyncio
+
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
@@ -61,16 +63,29 @@ def should_use_postgres_checkpointer() -> bool:
     return bool((settings.database_url or "").strip()) and (settings.llm_provider or "demo").lower() != "demo"
 
 
+async def _verifier_node_async(state):
+    # Offload sync verification/LLM adjudication so SSE and /cancel stay
+    # responsive while a provider call is in flight (bounded to 25s).
+    return await asyncio.to_thread(verifier_node, state)
+
+
+async def _synthesizer_node_async(state):
+    # Offload sync synthesis/LLM summary so a stalled provider cannot block
+    # the event loop; synthesizer_node enforces the 25s timeout and falls back
+    # to deterministic report generation.
+    return await asyncio.to_thread(synthesizer_node, state)
+
+
 def build_graph(checkpointer=None):
     builder = StateGraph(ResearchState)
     builder.add_node("planner", planner_node)
     builder.add_node("approval_gate", approval_gate)
     builder.add_node("web_researcher", web_researcher_node)
     builder.add_node("pdf_researcher", pdf_researcher_node)
-    builder.add_node("verifier", verifier_node)
+    builder.add_node("verifier", _verifier_node_async)
     builder.add_node("critic", critic_node)
     builder.add_node("follow_up_research", follow_up_research_node)
-    builder.add_node("synthesizer", synthesizer_node)
+    builder.add_node("synthesizer", _synthesizer_node_async)
     builder.add_edge(START, "planner")
     builder.add_edge("planner", "approval_gate")
     builder.add_conditional_edges(

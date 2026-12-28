@@ -62,6 +62,12 @@ export async function getResearch(id: string) {
   return res.json();
 }
 
+export async function cancelResearch(id: string) {
+  const res = await fetch(`${API}/api/research/${id}/cancel`, { method: "POST" });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
 export async function uploadDocument(file: File) {
   const form = new FormData();
   form.append("file", file);

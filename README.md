@@ -176,6 +176,7 @@ The Next.js home dashboard ships an executive dark-slate SaaS interface (`#0B112
 - **Live Agent Execution Graph**: Horizontal `Planner -> Human Approval -> Web & PDF Research -> Two-Stage Verifier -> Critic Loop -> SHA-256 Synthesizer` pipeline with glowing active/completed node states, status pill, and a collapsible execution log driven by SSE events and job status.
 - **Claim Verification Matrix**: Responsive table with emerald `SUPPORTED`, rose `CONFLICTING`, and amber `UNVERIFIED` verdict pills, deterministic math chips/breakdowns, confidence meters, and clickable `[Document.pdf · Page X]` proof triggers that open the Visual Document Proof drawer.
 - **Executive actions**: 1-click **Export PDF / Markdown / JSON** (`GET /api/jobs/{job_id}/export?format=...`), **Share Audit Link** (`?job=<job_id>`), copyable SHA-256 provenance bar, expandable source vault, and Markdown report preview. Shared `?job=` links hydrate the completed audit on mount.
+- **Stop / Cancel Run**: an active planning, approval, or running job shows a **Stop / Cancel Run** button in the composer that calls `POST /api/research/{job_id}/cancel` (also aliased at `/api/jobs/{job_id}/cancel`), immediately cancels the background task, and emits a terminal `cancelled` SSE status so the UI unlocks cleanly.
 
 Frontend environment variables (see `frontend/.env.example`):
 
@@ -196,6 +197,8 @@ Frontend environment variables (see `frontend/.env.example`):
 - 🧪 **Two-Stage Claim Verification**: Decomposes evidence into atomic claims, then scores entailment, numeric contradictions, and polarity conflicts as `SUPPORTED`, `CONFLICTING`, or `UNVERIFIED` with confidence scores and rationales.
 - 🧮 **Deterministic Math Verifier**: AST/Decimal financial cross-checker parses `₹`/`$`/`Cr`/`Lakh`/`M`/`B` and percentages, reconciles Q1–Q4, line-item, and explicit-equation arithmetic, and forces `CONFLICTING` with `MATH_DISCREPANCY` plus an exact calculation breakdown when numbers fail.
 - 📐 **Visual PDF Bounding-Box Citations**: Every PDF chunk stores `[x0, y0, x1, y1]` bbox, normalized coordinates, and page dimensions; clicking a `[Document.pdf · Page X]` badge opens a Visual Document Proof drawer with an amber highlight overlay and the math reconciliation trail.
+- ⏱️ **25s LLM Timeout & Deterministic Synthesis Fallback**: Every Gemini, OpenAI, and Groq call is wrapped in `asyncio.wait_for(..., timeout=25.0)` (with client retries disabled), and `synthesizer_node` automatically falls back to a complete deterministic report plus SHA-256 verification hash on timeout, `429` rate limit, or network error so jobs always reach `completed`.
+- 🛑 **Cancel Active Runs**: `POST /api/research/{job_id}/cancel` cancels the tracked background task and publishes a terminal `cancelled` event; the dashboard exposes a **Stop / Cancel Run** button while a job is active.
 - 🔁 **Bounded Critic Loop**: A critic reviews verification gaps and triggers at most one targeted follow-up retrieval loop (`max_critic_loops=1`) before synthesis.
 - 🔐 **SHA-256 Provenance**: Computes a canonical tamper-evident hash over `(job_id, thread_id, sorted claims, verdicts, citations)` plus a UTC verification timestamp.
 - 📡 **Reconnectable SSE Event Broker**: Upstash Redis Streams under `evidentra:sse:{job_id}` publish and replay events, with an automatic in-memory fallback for local development.
