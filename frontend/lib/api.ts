@@ -36,11 +36,47 @@ export type PageProof = {
   highlights: PageProofHighlight[];
 };
 
-export async function createResearch(question: string, scope: string, documentIds: string[] = []) {
+export async function createResearch(
+  question: string,
+  scope: string,
+  documentIds: string[] = [],
+  targetLanguage: string = "en"
+) {
   const res = await fetch(`${API}/api/research`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, scope, document_ids: documentIds }),
+    body: JSON.stringify({
+      question,
+      scope,
+      document_ids: documentIds,
+      target_language: targetLanguage,
+    }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function shareResearch(id: string) {
+  const res = await fetch(`${API}/api/jobs/${encodeURIComponent(id)}/share`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function deleteJob(id: string) {
+  const res = await fetch(`${API}/api/jobs/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function translateJob(id: string, targetLanguage: string) {
+  const res = await fetch(`${API}/api/jobs/${encodeURIComponent(id)}/translate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target_language: targetLanguage }),
   });
   if (!res.ok) throw new Error(await res.text());
   return res.json();

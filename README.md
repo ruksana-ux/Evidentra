@@ -177,6 +177,22 @@ The Next.js home dashboard ships an executive dark-slate SaaS interface (`#0B112
 - **Claim Verification Matrix**: Responsive table with emerald `SUPPORTED`, rose `CONFLICTING`, and amber `UNVERIFIED` verdict pills, deterministic math chips/breakdowns, confidence meters, and clickable `[Document.pdf · Page X]` proof triggers that open the Visual Document Proof drawer.
 - **Executive actions**: 1-click **Export PDF / Markdown / JSON** (`GET /api/jobs/{job_id}/export?format=...`), **Share Audit Link** (`?job=<job_id>`), copyable SHA-256 provenance bar, expandable source vault, and Markdown report preview. Shared `?job=` links hydrate the completed audit on mount.
 - **Stop / Cancel Run**: an active planning, approval, or running job shows a **Stop / Cancel Run** button in the composer that calls `POST /api/research/{job_id}/cancel` (also aliased at `/api/jobs/{job_id}/cancel`), immediately cancels the background task, and emits a terminal `cancelled` SSE status so the UI unlocks cleanly.
+- **Always-Visible Toolbar Share & Delete**: whenever a `job_id` exists, the investigation action bar beside **Start autonomous research** / **Stop / Cancel Run** always shows **Share Link** (`POST /api/jobs/{job_id}/share`, copies the share URL and shows a `"Copied!"` toast) and **Delete Job** (`DELETE /api/jobs/{job_id}`, requires confirmation, cancels any active task, clears job state/events, removes `?job=` from the URL, and resets the dashboard).
+- **Multilingual Input & 1-Click Report Translator**: choose a **Target report language** beside **Geographic / policy scope** before starting a run, and switch any completed report to another language right from the report header using the **Translate Report** dropdown + button.
+
+### 🌐 Multilingual Due Diligence & 1-Click Report Translator
+
+Evidentra supports **17 domestic Indian and global languages** across input/report targeting and one-click completed-report translation:
+
+| Region | Language codes |
+| :--- | :--- |
+| India | `en` English, `hi` Hindi, `kn` Kannada, `ta` Tamil, `te` Telugu, `mr` Marathi, `bn` Bengali, `gu` Gujarati, `ml` Malayalam, `pa` Punjabi |
+| Global | `es` Spanish, `fr` French, `de` German, `ja` Japanese, `ar` Arabic, `zh` Mandarin, `pt` Portuguese |
+
+- `GET /api/languages` returns the 17 supported codes, English labels, and native names.
+- `POST /api/research` accepts an optional `target_language` (default `en`) so synthesis writes the executive summary in the selected language; `POST /api/jobs/{job_id}/translate` (alias `/api/research/{job_id}/translate`) accepts `{"target_language": "hi"}` and returns the translated `executive_summary`, `claims`, rebuilt `report`, `language_label`, `translation_mode`, and unchanged `verification_hash`.
+- Translation calls Gemini, OpenAI, or Groq through the same strict **25s timeout** helper (`services/llm.py`) and uses a clean **deterministic offline fallback** when `LLM_PROVIDER=demo`, on rate limits, or on timeout.
+- Translated views are derived from canonical `original_report` / `original_claims` / `original_executive_summary` snapshots, so switching languages repeatedly never double-translates. Claim **statuses** (`SUPPORTED` / `CONFLICTING` / `UNVERIFIED`), confidence scores, `evidence_ids`, `[Document.pdf · Page X]` citations, math reconciliation details, and the canonical **SHA-256 verification hash** are always preserved verbatim. Results are cached per language for the lifetime of the job.
 
 Frontend environment variables (see `frontend/.env.example`):
 
@@ -199,6 +215,8 @@ Frontend environment variables (see `frontend/.env.example`):
 - 📐 **Visual PDF Bounding-Box Citations**: Every PDF chunk stores `[x0, y0, x1, y1]` bbox, normalized coordinates, and page dimensions; clicking a `[Document.pdf · Page X]` badge opens a Visual Document Proof drawer with an amber highlight overlay and the math reconciliation trail.
 - ⏱️ **25s LLM Timeout & Deterministic Synthesis Fallback**: Every Gemini, OpenAI, and Groq call is wrapped in `asyncio.wait_for(..., timeout=25.0)` (with client retries disabled), and `synthesizer_node` automatically falls back to a complete deterministic report plus SHA-256 verification hash on timeout, `429` rate limit, or network error so jobs always reach `completed`.
 - 🛑 **Cancel Active Runs**: `POST /api/research/{job_id}/cancel` cancels the tracked background task and publishes a terminal `cancelled` event; the dashboard exposes a **Stop / Cancel Run** button while a job is active.
+- 🌐 **17-Language Multilingual Reports & 1-Click Translator**: Target report language selector, localized synthesis summaries, and `POST /api/jobs/{job_id}/translate` with Gemini/OpenAI/Groq or deterministic offline fallback; preserves statuses, citations, and the SHA-256 provenance hash across language switches.
+- 🧰 **Always-Visible Share Link & Delete Job Toolbar**: `POST /api/jobs/{job_id}/share` copies a shareable audit URL with a `"Copied!"` toast, and `DELETE /api/jobs/{job_id}` confirms, cancels active work, and resets the dashboard.
 - 🔁 **Bounded Critic Loop**: A critic reviews verification gaps and triggers at most one targeted follow-up retrieval loop (`max_critic_loops=1`) before synthesis.
 - 🔐 **SHA-256 Provenance**: Computes a canonical tamper-evident hash over `(job_id, thread_id, sorted claims, verdicts, citations)` plus a UTC verification timestamp.
 - 📡 **Reconnectable SSE Event Broker**: Upstash Redis Streams under `evidentra:sse:{job_id}` publish and replay events, with an automatic in-memory fallback for local development.
@@ -280,7 +298,7 @@ python evals/run_eval.py
 
 ## 📤 Executive Report Exports
 
-Completed jobs can be exported via `GET /api/jobs/{job_id}/export?format=md|json|pdf` (or directly from the dashboard), including:
+Completed jobs can be exported via `GET /api/jobs/{job_id}/export?format=md|json|pdf` (or directly from the dashboard) in their currently selected report language, including:
 
 - Color-coded claim verification matrix (`SUPPORTED`, `CONFLICTING`, `UNVERIFIED`) with confidence scores and rationales
 - Exact `[filename · Page X]` PDF and web URL citations

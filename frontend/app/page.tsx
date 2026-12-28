@@ -5,12 +5,16 @@ import {
   approveResearch,
   cancelResearch,
   createResearch,
+  deleteJob,
   getExportUrl,
   getPageProof,
   getResearch,
+  shareResearch,
+  translateJob,
   uploadDocument,
   type PageProof,
 } from "@/lib/api";
+import { LANGUAGES, languageLabel, languageOptionLabel } from "@/lib/languages";
 
 type Ev = { type?: string; node?: string; status?: string; message?: string; report?: string };
 type MathDiscrepancy = {
@@ -329,11 +333,41 @@ function StopIcon() {
   );
 }
 
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 7h16" />
+      <path d="M9.5 7V4.8A.8.8 0 0 1 10.3 4h3.4a.8.8 0 0 1 .8.8V7" />
+      <path d="M6.5 7 7.4 19a1.5 1.5 0 0 0 1.5 1.4h6.2a1.5 1.5 0 0 0 1.5-1.4L17.5 7" />
+      <path d="M10 11v5.5M14 11v5.5" />
+    </svg>
+  );
+}
+
+function TranslateIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 5.5h9M8.5 4v1.5" />
+      <path d="M6 5.5c.7 3.6 2.6 6 5.6 7.6" />
+      <path d="M10.8 5.5c-.7 3.8-2.9 6.6-6.3 8.2" />
+      <path d="m13 20 3.6-9 3.5 9" />
+      <path d="M14.2 17h4.8" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [question, setQuestion] = useState(
     "Analyse the eligibility, financial requirements, deadlines and risks in this tender. Identify what needs independent verification."
   );
   const [scope, setScope] = useState("India");
+  const [targetLanguage, setTargetLanguage] = useState("en");
+  const [reportLanguage, setReportLanguage] = useState("en");
+  const [translateTo, setTranslateTo] = useState("en");
+  const [translating, setTranslating] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [toast, setToast] = useState("");
   const [jobId, setJobId] = useState("");
   const [status, setStatus] = useState("idle");
   const [events, setEvents] = useState<Ev[]>([]);
@@ -359,11 +393,24 @@ export default function Home() {
   const [simulatedStage, setSimulatedStage] = useState(2);
   const [cancelling, setCancelling] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const countedJobsRef = useRef<Set<string>>(new Set());
   const viewOnlyJobRef = useRef<string | null>(null);
 
   const workflowStages = deriveWorkflowStages(jobId, status, events, simulatedStage);
   const quotaPercent = Math.min(100, Math.round((quotaUsed / MONTHLY_QUOTA_LIMIT) * 100));
+
+  function showToast(message: string) {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(""), 2400);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   function markReportUsed(completedJobId: string) {
     if (!completedJobId || countedJobsRef.current.has(completedJobId)) return;
@@ -406,6 +453,10 @@ export default function Home() {
         setClaims(data.claims || []);
         setSources(data.sources || []);
         setVerificationHash(data.verification_hash || "");
+        const hydratedLanguage = data.target_language || "en";
+        setReportLanguage(hydratedLanguage);
+        setTranslateTo(hydratedLanguage);
+        setTargetLanguage(data.target_language || "en");
         if (["completed", "failed", "cancelled"].includes(data.status)) {
           setBusy(false);
         }
@@ -448,11 +499,15 @@ export default function Home() {
     setProofTarget(null);
     setProof(null);
     setShareCopied(false);
+    setReportLanguage(targetLanguage);
+    setTranslateTo(targetLanguage);
+    setTranslating(false);
     try {
       const data = await createResearch(
         question,
         scope,
-        documents.map((doc) => doc.id)
+        documents.map((doc) => doc.id),
+        targetLanguage
       );
       setJobId(data.research_id);
       setStatus(data.status);
@@ -622,7 +677,12 @@ export default function Home() {
               setVerificationHash(d.verification_hash || "");
               setStatus(d.status);
               setBusy(false);
-              if (d.status === "completed") markReportUsed(jobId);
+              if (d.status === "completed") {
+                const completedLanguage = d.target_language || "en";
+                setReportLanguage(completedLanguage);
+                setTranslateTo(completedLanguage);
+                markReportUsed(jobId);
+              }
             }
           });
           source.close();
@@ -642,7 +702,12 @@ export default function Home() {
               if (["completed", "failed", "cancelled"].includes(d.status)) {
                 source.close();
                 setBusy(false);
-                if (d.status === "completed") markReportUsed(jobId);
+                if (d.status === "completed") {
+                  const completedLanguage = d.target_language || "en";
+                  setReportLanguage(completedLanguage);
+                  setTranslateTo(completedLanguage);
+                  markReportUsed(jobId);
+                }
               }
             }
           })
@@ -693,15 +758,96 @@ export default function Home() {
   }
 
   async function shareAuditLink() {
-    if (!jobId) return;
-    const link = `${window.location.origin}${window.location.pathname}?job=${encodeURIComponent(jobId)}`;
+    if (!jobId || sharing) return;
+    setSharing(true);
+    setError("");
     try {
-      await navigator.clipboard.writeText(link);
-    } catch {
-      window.prompt("Copy audit link", link);
+      const data = await shareResearch(jobId);
+      const link =
+        data.share_url ||
+        data.url ||
+        `${window.location.origin}${window.location.pathname}?job=${encodeURIComponent(jobId)}`;
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch {
+        window.prompt("Copy audit link", link);
+      }
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 2000);
+      showToast("Copied!");
+    } catch (e) {
+      setError(String(e));
+      showToast("Unable to create share link");
+    } finally {
+      setSharing(false);
     }
-    setShareCopied(true);
-    setTimeout(() => setShareCopied(false), 2000);
+  }
+
+  async function deleteCurrentJob() {
+    if (!jobId || deleting) return;
+    const confirmed = window.confirm(
+      "Delete this investigation? This permanently removes the job, its report, and its verification audit trail."
+    );
+    if (!confirmed) return;
+    setDeleting(true);
+    setError("");
+    try {
+      await deleteJob(jobId);
+      closeProof();
+      setJobId("");
+      setStatus("idle");
+      setEvents([]);
+      setPlan([]);
+      setReport("");
+      setClaims([]);
+      setSources([]);
+      setVerificationHash("");
+      setExpandedSources({});
+      setShareCopied(false);
+      setCopiedHash(false);
+      setBusy(false);
+      setTranslating(false);
+      setReportLanguage(targetLanguage);
+      setTranslateTo(targetLanguage);
+      viewOnlyJobRef.current = null;
+      try {
+        window.history.replaceState(null, "", window.location.pathname);
+      } catch {
+        // History updates are best-effort.
+      }
+      showToast("Job deleted");
+    } catch (e) {
+      setError(String(e));
+      showToast("Unable to delete job");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function translateCurrentReport() {
+    if (!jobId || translating || status !== "completed") return;
+    setTranslating(true);
+    setError("");
+    try {
+      const data = await translateJob(jobId, translateTo);
+      const nextLanguage = data.target_language || translateTo;
+      setReport(data.report || "");
+      setClaims(data.claims || []);
+      if (data.sources) setSources(data.sources);
+      if (data.verification_hash) setVerificationHash(data.verification_hash);
+      setReportLanguage(nextLanguage);
+      const label = data.language_label || languageLabel(nextLanguage);
+      showToast(
+        data.translation_mode === "llm"
+          ? `Translated to ${label}`
+          : `Translated to ${label} (offline mode)`
+      );
+    } catch (e) {
+      setError(String(e));
+      showToast("Translation failed");
+    } finally {
+      setTranslating(false);
+    }
   }
 
   const supportedCount = claims.filter((claim) => claim.status === "SUPPORTED").length;
@@ -804,6 +950,23 @@ export default function Home() {
                     onChange={(e) => setScope(e.target.value)}
                   />
                 </div>
+                <div className="scope-field">
+                  <label className="field-label" htmlFor="target-language">
+                    Target report language
+                  </label>
+                  <select
+                    id="target-language"
+                    className="input select-input"
+                    value={targetLanguage}
+                    onChange={(e) => setTargetLanguage(e.target.value)}
+                  >
+                    {LANGUAGES.map((language) => (
+                      <option key={language.code} value={language.code}>
+                        {languageOptionLabel(language)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div className="scope-meta">
                   <span className="meta-label">Pipeline</span>
                   <span className="meta-value">Web + PDF + Math + Critic</span>
@@ -828,6 +991,28 @@ export default function Home() {
                     <StopIcon />
                     {cancelling ? "Cancelling…" : "Stop / Cancel Run"}
                   </button>
+                )}
+                {jobId && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-share"
+                      onClick={shareAuditLink}
+                      disabled={sharing}
+                    >
+                      <ShareIcon />
+                      {sharing ? "Sharing…" : "Share Link"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={deleteCurrentJob}
+                      disabled={deleting}
+                    >
+                      <TrashIcon />
+                      {deleting ? "Deleting…" : "Delete Job"}
+                    </button>
+                  </>
                 )}
                 {jobId && (
                   <span className="job-id-chip" title={jobId}>
@@ -1229,12 +1414,47 @@ export default function Home() {
 
         {report && (
           <section className="panel report-panel">
-            <div className="section-heading">
+            <div className="section-heading report-heading">
               <div>
                 <span className="eyebrow">EXECUTIVE DELIVERABLE</span>
                 <h2>Research report</h2>
+                <p className="muted panel-subtitle">
+                  Report language: <strong className="report-language-value">{languageLabel(reportLanguage)}</strong>
+                  {" · "}Citations, verdicts and SHA-256 provenance are preserved across translations.
+                </p>
               </div>
-              <span className="pill subtle-pill">Markdown preview</span>
+              <div className="report-header-actions">
+                <span className="pill subtle-pill">Markdown preview</span>
+                {status === "completed" && jobId && (
+                  <div className="translate-controls">
+                    <label className="visually-hidden" htmlFor="translate-language">
+                      Translate report to
+                    </label>
+                    <select
+                      id="translate-language"
+                      className="input select-input select-compact"
+                      value={translateTo}
+                      onChange={(e) => setTranslateTo(e.target.value)}
+                      disabled={translating}
+                    >
+                      {LANGUAGES.map((language) => (
+                        <option key={language.code} value={language.code}>
+                          {languageOptionLabel(language)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-secondary translate-btn"
+                      onClick={translateCurrentReport}
+                      disabled={translating || !translateTo}
+                    >
+                      <TranslateIcon />
+                      {translating ? "Translating…" : "Translate Report"}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
             <article className="report">{report}</article>
           </section>
@@ -1245,6 +1465,13 @@ export default function Home() {
           for legal, financial, or procurement decisions.
         </footer>
       </main>
+
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          <span className="toast-dot" aria-hidden="true" />
+          {toast}
+        </div>
+      )}
 
       {proofTarget && (
         <div className="proof-backdrop" onClick={closeProof}>

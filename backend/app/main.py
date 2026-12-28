@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import copy
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -13,14 +15,24 @@ from langgraph.types import Command
 
 from app.core.config import settings
 import app.graph.workflow as workflow_module
-from app.schemas.research import PlanApproval, ResearchCreate
+from app.schemas.research import PlanApproval, ResearchCreate, TranslationRequest
 from app.services.events import TERMINAL_STATUSES, event_broker
 from app.services.export import (
     render_json_audit_trail,
     render_markdown_report,
     render_pdf_report,
 )
+from app.services.languages import (
+    DEFAULT_LANGUAGE,
+    language_label,
+    list_languages,
+    normalize_language_code,
+)
 from app.services.pdf import extract_pdf
+from app.services.translator import (
+    extract_executive_summary,
+    translate_job_payload,
+)
 
 JOBS: dict[str, dict] = {}
 JOB_TASKS: dict[str, asyncio.Task] = {}
@@ -102,10 +114,19 @@ async def run_graph(job_id: str, initial=None, command=None):
                 return
             job["status"] = "completed" if result.get("report") else "cancelled"
             job["report"] = result.get("report")
+            job["executive_summary"] = result.get("executive_summary", "")
+            job["target_language"] = result.get("target_language", job.get("target_language", DEFAULT_LANGUAGE))
+            job["language_label"] = language_label(job["target_language"])
             job["claims"] = result.get("claims", [])
             job["sources"] = result.get("web_evidence", []) + result.get("pdf_evidence", [])
+            job["critique"] = result.get("critique", "")
             job["verification_hash"] = result.get("verification_hash")
             job["verified_at"] = result.get("verified_at")
+            # Canonical snapshot used as the translation source; translated
+            # views never overwrite these fields or the SHA-256 hash.
+            job["original_report"] = result.get("report")
+            job["original_claims"] = copy.deepcopy(result.get("claims", []))
+            job["original_executive_summary"] = result.get("executive_summary", "")
             await event_broker.publish(
                 job_id,
                 {
@@ -135,20 +156,36 @@ async def health():
     return {"status": "ok", "service": "evidentra-api"}
 
 
+@app.get("/api/languages")
+async def get_languages():
+    languages = list_languages()
+    return {"count": len(languages), "languages": languages}
+
+
 @app.post("/api/research")
 async def create_research(payload: ResearchCreate):
+    target_language = normalize_language_code(payload.target_language or DEFAULT_LANGUAGE)
+    if target_language is None:
+        raise HTTPException(400, f"Unsupported target_language: {payload.target_language}")
     job_id = str(uuid4())
     JOBS[job_id] = {
         "id": job_id,
         "question": payload.question,
         "scope": payload.scope,
+        "target_language": target_language,
+        "language_label": language_label(target_language),
         "status": "planning",
         "report": None,
+        "executive_summary": None,
+        "original_report": None,
+        "original_claims": [],
+        "original_executive_summary": None,
         "claims": [],
         "sources": [],
         "document_ids": [str(doc_id) for doc_id in payload.document_ids],
         "verification_hash": None,
         "verified_at": None,
+        "translations": {},
     }
     EVENT_OFFSETS[job_id] = 0
     event_broker.init_job(job_id)
@@ -156,6 +193,7 @@ async def create_research(payload: ResearchCreate):
         "research_id": job_id,
         "question": payload.question,
         "scope": payload.scope,
+        "target_language": target_language,
         "document_ids": payload.document_ids,
     }
     _start_job_task(job_id, run_graph(job_id, initial=initial))
@@ -204,6 +242,88 @@ async def approve_plan(job_id: str, payload: PlanApproval):
     return {"status": "running"}
 
 
+@app.post("/api/jobs/{job_id}/share")
+@app.post("/api/research/{job_id}/share")
+async def share_job(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    job = JOBS[job_id]
+    share_path = f"/?job={job_id}"
+    share_url = f"{settings.frontend_origin.rstrip('/')}{share_path}"
+    job["shared"] = True
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "share_url": share_url,
+        "url": share_url,
+        "share_path": share_path,
+        "shared": True,
+    }
+
+
+@app.delete("/api/jobs/{job_id}")
+@app.delete("/api/research/{job_id}")
+async def delete_job(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    task = JOB_TASKS.pop(job_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+    JOBS.pop(job_id, None)
+    EVENT_OFFSETS.pop(job_id, None)
+    event_broker.delete_job(job_id)
+    return {"deleted": True, "job_id": job_id, "status": "deleted"}
+
+
+def _ensure_original_snapshot(job: dict[str, Any]) -> None:
+    if "original_claims" not in job or job.get("original_claims") is None:
+        job["original_claims"] = copy.deepcopy(job.get("claims") or [])
+    if job.get("original_report") is None:
+        job["original_report"] = job.get("report")
+    if not job.get("original_executive_summary"):
+        job["original_executive_summary"] = extract_executive_summary(
+            job.get("original_report") or job.get("report"),
+            job.get("executive_summary"),
+        )
+
+
+@app.post("/api/jobs/{job_id}/translate")
+@app.post("/api/research/{job_id}/translate")
+async def translate_report(job_id: str, payload: TranslationRequest):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Research job not found")
+    job = JOBS[job_id]
+    if job["status"] != "completed":
+        raise HTTPException(409, "Report translation is available only for completed jobs")
+    target_language = normalize_language_code(payload.target_language)
+    if target_language is None:
+        raise HTTPException(400, f"Unsupported target_language: {payload.target_language}")
+    _ensure_original_snapshot(job)
+    translations = job.setdefault("translations", {})
+    cached = translations.get(target_language)
+    result = dict(cached) if isinstance(cached, dict) else translate_job_payload(job, target_language)
+    translations[target_language] = result
+    job.update(
+        {
+            "target_language": result["target_language"],
+            "language_label": result["language_label"],
+            "translation_mode": result["translation_mode"],
+            "executive_summary": result["executive_summary"],
+            "claims": copy.deepcopy(result["claims"]),
+            "report": result["report"],
+            "translated_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    # Canonical provenance hash is immutable across translations.
+    job["verification_hash"] = job.get("verification_hash") or result["verification_hash"]
+    return {
+        **job,
+        "job_id": job_id,
+        "language": result["target_language"],
+        "translated": True,
+    }
+
+
 @app.post("/api/research/{job_id}/cancel")
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_research(job_id: str):
@@ -229,7 +349,7 @@ async def stream_events(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(404, "Research job not found")
     return StreamingResponse(
-        event_broker.stream(job_id, lambda jid: JOBS[jid]["status"]),
+        event_broker.stream(job_id, lambda jid: JOBS.get(jid, {}).get("status", "cancelled")),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

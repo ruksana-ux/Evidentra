@@ -44,6 +44,10 @@ class EventBroker:
         self._events.clear()
         self._queues.clear()
 
+    def delete_job(self, job_id: str) -> None:
+        self._events.pop(job_id, None)
+        self._queues.pop(job_id, None)
+
     async def publish(self, job_id: str, event: dict[str, Any]) -> None:
         self._events.setdefault(job_id, []).append(event)
         q = self._queues.get(job_id)

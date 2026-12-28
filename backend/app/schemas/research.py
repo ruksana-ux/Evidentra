@@ -6,6 +6,11 @@ class ResearchCreate(BaseModel):
     question: str = Field(min_length=12, max_length=5000)
     scope: str = Field(default="India", max_length=200)
     document_ids: list[str] = []
+    target_language: str = Field(default="en", max_length=32)
+
+
+class TranslationRequest(BaseModel):
+    target_language: str = Field(min_length=2, max_length=32)
 
 
 class PlanApproval(BaseModel):

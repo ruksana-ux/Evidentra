@@ -6,6 +6,7 @@ class ResearchState(TypedDict):
     research_id: str
     question: str
     scope: str
+    target_language: NotRequired[str]
     document_ids: NotRequired[list[str]]
     plan: NotRequired[list[str]]
     constraints: NotRequired[list[str]]
@@ -20,6 +21,7 @@ class ResearchState(TypedDict):
     needs_follow_up: NotRequired[bool]
     follow_up_query: NotRequired[str]
     report: NotRequired[str]
+    executive_summary: NotRequired[str]
     verification_hash: NotRequired[str]
     verified_at: NotRequired[str]
     events: NotRequired[Annotated[list[dict[str, Any]], operator.add]]
