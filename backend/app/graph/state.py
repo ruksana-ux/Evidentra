@@ -13,6 +13,8 @@ class ResearchState(TypedDict):
     web_evidence: NotRequired[list[dict[str, Any]]]
     pdf_evidence: NotRequired[list[dict[str, Any]]]
     claims: NotRequired[list[dict[str, Any]]]
+    target_claim: NotRequired[str]
+    use_llm: NotRequired[bool]
     critique: NotRequired[str]
     critic_loops: NotRequired[int]
     needs_follow_up: NotRequired[bool]

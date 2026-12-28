@@ -1,6 +1,7 @@
 {
   "benchmark": "Evidentra 30-Case Claim Verification Accuracy Benchmark",
   "mode": "offline-deterministic",
+  "verifier": "app.agents.nodes.verifier_node",
   "evidentra_verifier": {
     "total_cases": 30,
     "correct": 29,
@@ -52,6 +53,10 @@
         "support": 10
       }
     }
+  },
+  "comparison": {
+    "overall_accuracy_delta": 0.6334,
+    "unsupported_claim_catch_rate_delta": 0.95
   },
   "cases": [
     {

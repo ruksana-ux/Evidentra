@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from app.services.pdf import index_pdf_chunks, search_pdf_chunks
 from app.services.provenance import compute_verification_hash
 from app.services.search import search_web
-from app.services.verifier import format_citation, verify_evidence
+from app.services.verifier import format_citation, score_claim_entailment, verify_evidence
 
 
 def planner_node(state):
@@ -76,7 +76,17 @@ def pdf_researcher_node(state):
 
 def verifier_node(state):
     evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
-    claims = verify_evidence(evidence)
+    target_claim = state.get("target_claim") or state.get("claim_text") or state.get("claim")
+    if target_claim:
+        claims = [
+            score_claim_entailment(
+                str(target_claim),
+                evidence,
+                use_llm=state.get("use_llm"),
+            )
+        ]
+    else:
+        claims = verify_evidence(evidence, use_llm=state.get("use_llm"))
     return {
         "claims": claims,
         "events": [
