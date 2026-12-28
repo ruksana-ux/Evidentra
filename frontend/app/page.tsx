@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
   API,
   approveResearch,
@@ -59,11 +59,83 @@ type ProofTarget = {
   citation: string;
 };
 type UploadedDoc = { id: string; filename: string; chunks: number };
+type StageState = "pending" | "active" | "completed" | "failed";
+type WorkflowStage = {
+  key: string;
+  label: string;
+  detail: string;
+  state: StageState;
+};
+
+const WORKSPACE_ORG =
+  process.env.NEXT_PUBLIC_CLERK_ORG_ID ||
+  process.env.NEXT_PUBLIC_DEFAULT_ORG_ID ||
+  "org_dev_default";
+
+const MONTHLY_QUOTA_LIMIT = (() => {
+  const parsed = Number(process.env.NEXT_PUBLIC_MONTHLY_REPORT_QUOTA);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 25;
+})();
+
+const WORKFLOW_DEFINITION = [
+  { key: "planner", label: "Planner", detail: "Decompose question" },
+  { key: "approval", label: "Human Approval", detail: "Interrupt gate" },
+  { key: "research", label: "Web & PDF Research", detail: "Tavily + PyMuPDF" },
+  { key: "verifier", label: "Two-Stage Verifier", detail: "Entailment + math" },
+  { key: "critic", label: "Critic Loop", detail: "Max 1 follow-up" },
+  { key: "synthesizer", label: "SHA-256 Synthesizer", detail: "Report + provenance" },
+];
+
+function quotaStorageKey(date = new Date()) {
+  return `evidentra:quota:${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function readCountedJobs(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(quotaStorageKey());
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 function verdictClass(status: string) {
   if (status === "SUPPORTED") return "pill verdict-supported";
   if (status === "CONFLICTING") return "pill verdict-conflicting";
   return "pill verdict-unverified";
+}
+
+function statusTone(status: string) {
+  if (status === "completed") return "status-tone status-tone-success";
+  if (status === "running" || status === "planning" || status === "loading") return "status-tone status-tone-active";
+  if (status === "awaiting_approval") return "status-tone status-tone-warn";
+  if (status === "failed" || status === "cancelled") return "status-tone status-tone-danger";
+  return "status-tone";
+}
+
+function statusLabel(status: string) {
+  switch (status) {
+    case "idle":
+      return "Idle";
+    case "planning":
+      return "Planning";
+    case "loading":
+      return "Loading shared audit";
+    case "awaiting_approval":
+      return "Awaiting approval";
+    case "running":
+      return "Agents running";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status;
+  }
 }
 
 function parsePdfCitation(citation: string): { filename: string; pageNumber: number } | null {
@@ -82,6 +154,172 @@ function mathStatusLabel(claim: ClaimItem) {
   return status ? status.replace(/_/g, " ") : "";
 }
 
+function deriveWorkflowStages(
+  jobId: string,
+  status: string,
+  events: Ev[],
+  simulatedStage: number
+): WorkflowStage[] {
+  const completed = new Set<number>();
+  let active = -1;
+  const started = Boolean(jobId) && status !== "idle" && status !== "loading";
+  if (started) active = 0;
+
+  for (const ev of events) {
+    if (ev.type === "node" && ev.status === "completed") {
+      switch (ev.node) {
+        case "planner":
+          completed.add(0);
+          active = 1;
+          break;
+        case "web_researcher":
+        case "pdf_researcher":
+          completed.add(2);
+          active = 3;
+          break;
+        case "follow_up_research":
+          completed.add(2);
+          completed.delete(3);
+          completed.delete(4);
+          active = 3;
+          break;
+        case "verifier":
+          completed.add(3);
+          active = 4;
+          break;
+        case "critic":
+          completed.add(4);
+          active = 5;
+          break;
+        case "synthesizer":
+          completed.add(5);
+          active = 6;
+          break;
+        default:
+          break;
+      }
+    } else if (ev.type === "status") {
+      if (ev.status === "awaiting_approval") {
+        completed.add(0);
+        active = 1;
+      }
+      if (ev.status === "running") {
+        completed.add(0);
+        completed.add(1);
+        active = 2;
+      }
+      if (ev.status === "completed") {
+        for (let i = 0; i < 6; i += 1) completed.add(i);
+        active = 6;
+      }
+    }
+  }
+
+  if (status === "awaiting_approval") {
+    completed.add(0);
+    active = 1;
+  } else if (status === "completed") {
+    for (let i = 0; i < 6; i += 1) completed.add(i);
+    active = 6;
+  } else if (status === "failed" || status === "cancelled") {
+    active = -1;
+  } else if (status === "running") {
+    completed.add(0);
+    completed.add(1);
+    // Backend publishes graph events when the run finishes; simulate the active
+    // stage while the run is in flight so the workflow graph feels live.
+    const terminalObserved =
+      completed.has(5) || events.some((ev) => ev.type === "status" && ev.status === "completed");
+    if (!terminalObserved) {
+      active = Math.max(2, Math.min(5, simulatedStage));
+      for (let i = 0; i < active; i += 1) completed.add(i);
+    }
+  } else if (status === "planning" && active < 0) {
+    active = 0;
+  }
+
+  if (active >= 6) {
+    for (let i = 0; i < 6; i += 1) completed.add(i);
+    active = -1;
+  }
+  if (active >= 0) completed.delete(active);
+
+  return WORKFLOW_DEFINITION.map((stage, idx) => ({
+    ...stage,
+    state: completed.has(idx) ? "completed" : active === idx ? "active" : "pending",
+  }));
+}
+
+function CompassLogo() {
+  return (
+    <svg viewBox="0 0 40 40" className="brand-svg" aria-hidden="true">
+      <circle cx="20" cy="20" r="17.5" fill="none" stroke="currentColor" strokeOpacity="0.28" strokeWidth="1.5" />
+      <circle cx="20" cy="20" r="12.5" fill="none" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1" strokeDasharray="2 4" />
+      <path d="M26.8 13.2 22.5 22.5 13.2 26.8 17.5 17.5Z" fill="currentColor" />
+      <path d="M26.8 13.2 20 20" stroke="#0B1120" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="20" cy="20" r="2.1" fill="#0B1120" />
+    </svg>
+  );
+}
+
+function UploadIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 16V4" />
+      <path d="m7.5 8.5 4.5-4.5 4.5 4.5" />
+      <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2" />
+    </svg>
+  );
+}
+
+function DocumentIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+      <path d="M14 3v5h5" />
+      <path d="M8.5 13h7M8.5 17h4.5" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg icon-check" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m5 12.5 4.5 4.5L19 7.5" />
+    </svg>
+  );
+}
+
+function DownloadIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 4v11" />
+      <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+      <path d="M5 19.5h14" />
+    </svg>
+  );
+}
+
+function ShareIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="18" cy="5.5" r="2.5" />
+      <circle cx="6" cy="12" r="2.5" />
+      <circle cx="18" cy="18.5" r="2.5" />
+      <path d="m8.3 10.8 7.4-4M8.3 13.2l7.4 4" />
+    </svg>
+  );
+}
+
+function ArrowIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5 12h14" />
+      <path d="m13 6 6 6-6 6" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [question, setQuestion] = useState(
     "Analyse the eligibility, financial requirements, deadlines and risks in this tender. Identify what needs independent verification."
@@ -96,19 +334,100 @@ export default function Home() {
   const [sources, setSources] = useState<SourceItem[]>([]);
   const [verificationHash, setVerificationHash] = useState("");
   const [copiedHash, setCopiedHash] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [documents, setDocuments] = useState<UploadedDoc[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [dragActive, setDragActive] = useState(false);
   const [proofTarget, setProofTarget] = useState<ProofTarget | null>(null);
   const [proof, setProof] = useState<PageProof | null>(null);
   const [proofLoading, setProofLoading] = useState(false);
   const [proofError, setProofError] = useState("");
+  const [quotaUsed, setQuotaUsed] = useState(0);
+  const [simulatedStage, setSimulatedStage] = useState(2);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const countedJobsRef = useRef<Set<string>>(new Set());
+  const viewOnlyJobRef = useRef<string | null>(null);
+
+  const workflowStages = deriveWorkflowStages(jobId, status, events, simulatedStage);
+  const quotaPercent = Math.min(100, Math.round((quotaUsed / MONTHLY_QUOTA_LIMIT) * 100));
+
+  function markReportUsed(completedJobId: string) {
+    if (!completedJobId || countedJobsRef.current.has(completedJobId)) return;
+    if (viewOnlyJobRef.current === completedJobId) return;
+    countedJobsRef.current.add(completedJobId);
+    const counted = Array.from(countedJobsRef.current);
+    try {
+      window.localStorage.setItem(quotaStorageKey(), JSON.stringify(counted));
+    } catch {
+      // Storage may be unavailable in private mode; quota still updates in memory.
+    }
+    setQuotaUsed(counted.length);
+  }
+
+  useEffect(() => {
+    const counted = readCountedJobs();
+    countedJobsRef.current = new Set(counted);
+    setQuotaUsed(counted.length);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sharedJob = new URLSearchParams(window.location.search).get("job");
+    if (!sharedJob) return;
+    // Opening someone else's audit link is a read-only view and should not
+    // consume the viewer's monthly report quota.
+    if (!countedJobsRef.current.has(sharedJob)) {
+      viewOnlyJobRef.current = sharedJob;
+    }
+    let alive = true;
+    setStatus("loading");
+    setBusy(true);
+    getResearch(sharedJob)
+      .then((data) => {
+        if (!alive) return;
+        setJobId(sharedJob);
+        setStatus(data.status || "idle");
+        setPlan(data.plan || []);
+        setReport(data.report || "");
+        setClaims(data.claims || []);
+        setSources(data.sources || []);
+        setVerificationHash(data.verification_hash || "");
+        if (["completed", "failed", "cancelled"].includes(data.status)) {
+          setBusy(false);
+        }
+      })
+      .catch(() => {
+        if (alive) {
+          setStatus("idle");
+          setBusy(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+    // Shared audit hydration runs once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (status !== "running") {
+      setSimulatedStage(2);
+      return;
+    }
+    setSimulatedStage(2);
+    const timer = window.setInterval(() => {
+      setSimulatedStage((prev) => (prev < 5 ? prev + 1 : prev));
+    }, 1700);
+    return () => window.clearInterval(timer);
+  }, [status, jobId]);
 
   async function start() {
     setBusy(true);
+    viewOnlyJobRef.current = null;
     setError("");
     setEvents([]);
     setReport("");
@@ -118,6 +437,7 @@ export default function Home() {
     setVerificationHash("");
     setProofTarget(null);
     setProof(null);
+    setShareCopied(false);
     try {
       const data = await createResearch(
         question,
@@ -126,31 +446,70 @@ export default function Home() {
       );
       setJobId(data.research_id);
       setStatus(data.status);
+      try {
+        const nextUrl = `${window.location.pathname}?job=${encodeURIComponent(data.research_id)}`;
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // History updates are best-effort.
+      }
     } catch (e) {
       setError(String(e));
       setBusy(false);
     }
   }
 
-  async function handleUpload(file?: File) {
-    if (!file) return;
+  async function handleFiles(input: FileList | File[]) {
+    const files = Array.from(input);
+    if (!files.length) return;
+    const pdfFiles = files.filter(
+      (file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")
+    );
+    if (!pdfFiles.length) {
+      setUploadError("Only PDF evidence files are supported.");
+      return;
+    }
     setUploading(true);
     setUploadError("");
     try {
-      const data = await uploadDocument(file);
-      setDocuments((old) => [
-        ...old,
-        {
-          id: data.document_id,
-          filename: data.filename,
-          chunks: data.chunks_extracted ?? data.pages_extracted ?? 0,
-        },
-      ]);
+      for (const file of pdfFiles) {
+        const data = await uploadDocument(file);
+        setDocuments((old) => [
+          ...old,
+          {
+            id: data.document_id,
+            filename: data.filename,
+            chunks: data.chunks_extracted ?? data.pages_extracted ?? 0,
+          },
+        ]);
+      }
     } catch (e) {
       setUploadError(String(e));
     } finally {
       setUploading(false);
     }
+  }
+
+  function handleDragOver(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    if (!busy && !uploading) setDragActive(true);
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragActive(false);
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragActive(false);
+    if (busy || uploading) return;
+    if (event.dataTransfer.files?.length) {
+      void handleFiles(event.dataTransfer.files);
+    }
+  }
+
+  function removeDocument(docId: string) {
+    setDocuments((old) => old.filter((doc) => doc.id !== docId));
   }
 
   function openProof(claim: ClaimItem, citation: string) {
@@ -253,6 +612,7 @@ export default function Home() {
               setVerificationHash(d.verification_hash || "");
               setStatus(d.status);
               setBusy(false);
+              if (d.status === "completed") markReportUsed(jobId);
             }
           });
           source.close();
@@ -272,6 +632,7 @@ export default function Home() {
               if (["completed", "failed", "cancelled"].includes(d.status)) {
                 source.close();
                 setBusy(false);
+                if (d.status === "completed") markReportUsed(jobId);
               }
             }
           })
@@ -297,226 +658,555 @@ export default function Home() {
 
   async function copyHash() {
     if (!verificationHash) return;
-    await navigator.clipboard.writeText(verificationHash);
+    try {
+      await navigator.clipboard.writeText(verificationHash);
+    } catch {
+      // Clipboard may not be available on insecure origins.
+    }
     setCopiedHash(true);
     setTimeout(() => setCopiedHash(false), 2000);
   }
 
+  async function shareAuditLink() {
+    if (!jobId) return;
+    const link = `${window.location.origin}${window.location.pathname}?job=${encodeURIComponent(jobId)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+    } catch {
+      window.prompt("Copy audit link", link);
+    }
+    setShareCopied(true);
+    setTimeout(() => setShareCopied(false), 2000);
+  }
+
+  const supportedCount = claims.filter((claim) => claim.status === "SUPPORTED").length;
+  const conflictingCount = claims.filter((claim) => claim.status === "CONFLICTING").length;
+  const unverifiedCount = claims.filter((claim) => claim.status === "UNVERIFIED").length;
+
   return (
-    <main className="shell">
-      <div className="row">
-        <span className="pill">AUTONOMOUS RESEARCH</span>
-        <span className="pill">EVIDENCE-FIRST AI</span>
-      </div>
-      <h1 style={{ fontSize: 42, marginBottom: 4 }}>Evidentra</h1>
-      <p className="muted">Investigate complex questions. Inspect evidence. Keep humans in control.</p>
-
-      <div className="grid">
-        <section className="panel">
-          <h2>Start a research investigation</h2>
-          <label>Research question</label>
-          <textarea className="input" rows={6} value={question} onChange={(e) => setQuestion(e.target.value)} />
-          <label>Geographic / policy scope</label>
-          <input className="input" value={scope} onChange={(e) => setScope(e.target.value)} />
-          <label>Supporting PDFs (optional)</label>
-          <input
-            className="input file-input"
-            type="file"
-            accept="application/pdf"
-            disabled={uploading || busy}
-            onChange={(e) => handleUpload(e.target.files?.[0])}
-          />
-          {uploading && <p className="muted">Extracting text and bounding boxes…</p>}
-          {uploadError && <p style={{ color: "#ff9d9d" }}>{uploadError}</p>}
-          {documents.length > 0 && (
-            <div className="row" style={{ marginBottom: 10 }}>
-              {documents.map((doc) => (
-                <span className="pill" key={doc.id}>
-                  PDF: {doc.filename} · {doc.chunks} chunk{doc.chunks === 1 ? "" : "s"}
-                </span>
-              ))}
+    <>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <span className="brand-mark">
+              <CompassLogo />
+            </span>
+            <div className="brand-copy">
+              <span className="brand-name">Evidentra</span>
+              <span className="brand-tag">Evidence-Verified Due Diligence</span>
             </div>
-          )}
-          <button className="btn" disabled={busy || question.trim().length < 12} onClick={start}>
-            {busy ? "Research running…" : "Start autonomous research"}
-          </button>
-          {error && <p style={{ color: "#ff9d9d" }}>{error}</p>}
-          {jobId && <p className="muted">Job: {jobId}</p>}
+          </div>
+
+          <div className="topbar-meta">
+            <div className="workspace-badge" title="Active Evidentra workspace">
+              <span className="workspace-pulse" />
+              <span className="workspace-copy">
+                <span className="workspace-label">Workspace</span>
+                <strong>{WORKSPACE_ORG}</strong>
+              </span>
+              <svg viewBox="0 0 16 16" className="chevron" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </div>
+
+            <div className="quota-pill" title={`${quotaUsed} of ${MONTHLY_QUOTA_LIMIT} monthly reports used`}>
+              <span className="quota-dot" />
+              <span className="quota-text">
+                <strong>{quotaUsed}</strong> / {MONTHLY_QUOTA_LIMIT} reports
+              </span>
+              <span className="quota-track" aria-hidden="true">
+                <span className="quota-fill" style={{ width: `${quotaPercent}%` }} />
+              </span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="shell">
+        <section className="hero">
+          <div className="hero-eyebrow-row">
+            <span className="eyebrow-pill">
+              <span className="eyebrow-dot" />
+              EVIDENCE-FIRST AI
+            </span>
+            <span className="pill subtle-pill">HUMAN-IN-THE-LOOP</span>
+            <span className="pill subtle-pill">DETERMINISTIC MATH</span>
+            <span className="pill subtle-pill">VISUAL PDF PROOF</span>
+          </div>
+          <h1 className="hero-title">
+            Autonomous due diligence,
+            <span className="hero-title-accent"> verified to the source.</span>
+          </h1>
+          <p className="hero-subtitle">
+            Investigate complex questions across web and PDF evidence. Inspect exact bounding-box citations,
+            deterministic financial reconciliations, and a tamper-evident SHA-256 audit trail.
+          </p>
         </section>
 
-        <section className="panel">
-          <h2>Agent execution</h2>
-          <div className="row">
-            <span className="pill">Status: {status}</span>
+        <section className="panel intake-panel">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">NEW INVESTIGATION</span>
+              <h2>Start a research investigation</h2>
+            </div>
+            <span className="pill subtle-pill">Plan approval gate enabled</span>
           </div>
-          {events.length === 0 ? (
-            <p className="muted">Agent events will appear here.</p>
-          ) : (
-            events.map((e, i) => (
-              <div className="event" key={i}>
-                <b>{e.node || e.type || "event"}</b>
-                <div className="muted">{e.message || e.status}</div>
+
+          <div className="composer-grid">
+            <div className="question-column">
+              <label className="field-label" htmlFor="research-question">
+                Research question
+              </label>
+              <textarea
+                id="research-question"
+                className="input textarea"
+                rows={6}
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder="Describe the due-diligence question, entities, clauses, or figures to verify…"
+              />
+              <div className="scope-row">
+                <div className="scope-field">
+                  <label className="field-label" htmlFor="research-scope">
+                    Geographic / policy scope
+                  </label>
+                  <input
+                    id="research-scope"
+                    className="input"
+                    value={scope}
+                    onChange={(e) => setScope(e.target.value)}
+                  />
+                </div>
+                <div className="scope-meta">
+                  <span className="meta-label">Pipeline</span>
+                  <span className="meta-value">Web + PDF + Math + Critic</span>
+                </div>
               </div>
-            ))
-          )}
-        </section>
-      </div>
-
-      {status === "awaiting_approval" && (
-        <section className="panel">
-          <h2>Human approval required</h2>
-          <p className="muted">Review or edit the agent&apos;s research questions before allowing it to continue.</p>
-          {plan.map((p, i) => (
-            <textarea
-              className="input"
-              rows={2}
-              key={i}
-              value={p}
-              onChange={(e) => setPlan((old) => old.map((v, j) => (j === i ? e.target.value : v)))}
-            />
-          ))}
-          <div className="row">
-            <button
-              className="btn-secondary"
-              onClick={() =>
-                setPlan((old) => [...old, "Check the latest official primary-source publication and its effective date."])
-              }
-            >
-              Add research question
-            </button>
-            <button className="btn" onClick={approve}>
-              Approve and continue
-            </button>
-          </div>
-        </section>
-      )}
-
-      {status === "completed" && jobId && (
-        <section className="panel">
-          <div className="between">
-            <h2>Evidence verification matrix</h2>
-            <div className="row">
-              <a className="btn-secondary" href={getExportUrl(jobId, "md")} download>
-                Export Markdown
-              </a>
-              <a className="btn-secondary" href={getExportUrl(jobId, "pdf")} download>
-                Export PDF
-              </a>
-              <a className="btn-secondary" href={getExportUrl(jobId, "json")} download>
-                Export JSON
-              </a>
-            </div>
-          </div>
-
-          {verificationHash && (
-            <div className="row" style={{ marginTop: 10, marginBottom: 14 }}>
-              <span className="pill">SHA-256 Provenance</span>
-              <span className="hash-box">{verificationHash}</span>
-              <button className="btn-secondary" onClick={copyHash}>
-                {copiedHash ? "Copied" : "Copy Hash"}
-              </button>
-            </div>
-          )}
-
-          {claims.map((claim, idx) => (
-            <div className="claim-card" key={idx}>
-              <div className="between">
-                <span className={verdictClass(claim.status)}>{claim.status}</span>
-                {typeof claim.confidence === "number" && (
-                  <span className="pill">Confidence: {(claim.confidence * 100).toFixed(0)}%</span>
+              <div className="composer-actions">
+                <button
+                  className="btn btn-primary"
+                  disabled={busy || question.trim().length < 12}
+                  onClick={start}
+                >
+                  {busy ? "Research running…" : "Start autonomous research"}
+                  {!busy && <ArrowIcon />}
+                </button>
+                {jobId && (
+                  <span className="job-id-chip" title={jobId}>
+                    Job <b>{jobId.slice(0, 8)}</b>
+                  </span>
                 )}
               </div>
-              <p style={{ marginBottom: 6 }}>{claim.text}</p>
-              <div className="muted" style={{ fontSize: 13 }}>
-                {claim.rationale || claim.explanation}
+              {error && <p className="error-text">{error}</p>}
+            </div>
+
+            <div className="upload-column">
+              <label className="field-label">PDF evidence upload</label>
+              <div
+                className={`dropzone ${dragActive ? "dropzone-active" : ""} ${uploading ? "dropzone-busy" : ""}`}
+                role="button"
+                tabIndex={0}
+                aria-label="Drag and drop or browse PDF evidence"
+                onClick={() => {
+                  if (!busy && !uploading) fileInputRef.current?.click();
+                }}
+                onKeyDown={(event) => {
+                  if ((event.key === "Enter" || event.key === " ") && !busy && !uploading) {
+                    event.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={handleDragOver}
+                onDragEnter={handleDragOver}
+                onDragLeave={handleDragLeave}
+                onDrop={handleDrop}
+              >
+                <input
+                  ref={fileInputRef}
+                  className="visually-hidden"
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  multiple
+                  disabled={busy || uploading}
+                  onChange={(event) => {
+                    if (event.target.files?.length) void handleFiles(event.target.files);
+                    event.target.value = "";
+                  }}
+                />
+                <div className="dropzone-icon">
+                  <UploadIcon />
+                </div>
+                <div className="dropzone-title">
+                  {uploading ? "Extracting text + bounding boxes…" : "Drop PDF evidence here"}
+                </div>
+                <div className="dropzone-sub">
+                  or <span className="dropzone-link">browse files</span> · attach multiple PDFs
+                </div>
+                <div className="dropzone-features">
+                  <span>PyMuPDF paragraphs</span>
+                  <span>BBox proof overlays</span>
+                </div>
               </div>
-              {(() => {
-                const label = mathStatusLabel(claim);
-                if (!label) return null;
-                const discrepancy = (claim.math_discrepancies?.length ?? 0) > 0 || label === "MATH DISCREPANCY";
-                return (
-                  <div className={`claim-math-summary ${discrepancy ? "claim-math-alert" : "claim-math-ok"}`}>
-                    <b>{label}</b>
-                    {claim.math_breakdown && claim.math_breakdown.length > 0 && <span>{claim.math_breakdown[0]}</span>}
-                  </div>
-                );
-              })()}
-              {claim.citations && claim.citations.length > 0 && (
-                <div className="row" style={{ marginTop: 8 }}>
-                  {claim.citations.map((cit, cIdx) => {
-                    const isPdfCitation = !!parsePdfCitation(cit);
-                    return isPdfCitation ? (
+              {uploadError && <p className="error-text">{uploadError}</p>}
+              {documents.length > 0 ? (
+                <div className="upload-list">
+                  {documents.map((doc) => (
+                    <div className="file-chip" key={doc.id}>
+                      <span className="file-chip-icon">
+                        <DocumentIcon />
+                      </span>
+                      <span className="file-chip-copy">
+                        <strong>{doc.filename}</strong>
+                        <span>
+                          {doc.chunks} chunk{doc.chunks === 1 ? "" : "s"} · bbox indexed
+                        </span>
+                      </span>
                       <button
                         type="button"
-                        className="pill citation-badge citation-badge-pdf"
-                        key={cIdx}
-                        onClick={() => openProof(claim, cit)}
-                        title="Open Visual Document Proof"
+                        className="file-chip-remove"
+                        aria-label={`Remove ${doc.filename}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          removeDocument(doc.id);
+                        }}
                       >
-                        {cit}
-                        <span className="citation-proof-hint">Visual proof</span>
+                        ×
                       </button>
-                    ) : (
-                      <span className="pill" key={cIdx}>
-                        {cit}
-                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="upload-hint">
+                  Attachments are indexed for visual citation proof and passed to the research job as
+                  <code> document_ids</code>.
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel workflow-panel">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">LIVE ORCHESTRATION</span>
+              <h2>Agent execution graph</h2>
+            </div>
+            <div className="row">
+              <span className={statusTone(status)}>
+                <span className="status-dot" />
+                {statusLabel(status)}
+              </span>
+            </div>
+          </div>
+
+          <div className="workflow-track" aria-label="Agent execution workflow">
+            {workflowStages.map((stage, idx) => (
+              <div className="workflow-step" key={stage.key}>
+                <div className={`workflow-node ${stage.state}`}>
+                  <div className="node-top">
+                    <span className="node-orb">
+                      {stage.state === "completed" ? <CheckIcon /> : String(idx + 1).padStart(2, "0")}
+                    </span>
+                    <span className="node-state-label">
+                      {stage.state === "completed"
+                        ? "Complete"
+                        : stage.state === "active"
+                          ? "Active"
+                          : "Queued"}
+                    </span>
+                  </div>
+                  <div className="node-copy">
+                    <strong>{stage.label}</strong>
+                    <span>{stage.detail}</span>
+                  </div>
+                </div>
+                {idx < workflowStages.length - 1 && (
+                  <span
+                    className={`workflow-connector ${
+                      stage.state === "completed" ? "connector-completed" : stage.state === "active" ? "connector-active" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+
+          {events.length > 0 && (
+            <details className="execution-details">
+              <summary>
+                Execution log <span className="pill subtle-pill">{events.length} events</span>
+              </summary>
+              <div className="event-stream">
+                {events.map((e, i) => (
+                  <div className="event-row" key={i}>
+                    <span className={`event-dot ${e.status === "completed" ? "event-dot-done" : ""}`} />
+                    <b>{e.node || e.type || "event"}</b>
+                    <span className="muted">{e.message || e.status}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </section>
+
+        {status === "awaiting_approval" && (
+          <section className="panel approval-panel">
+            <div className="section-heading">
+              <div>
+                <span className="eyebrow eyebrow-amber">HUMAN APPROVAL REQUIRED</span>
+                <h2>Review the research plan</h2>
+              </div>
+              <span className="pill status-tone status-tone-warn">
+                <span className="status-dot" />
+                Interrupt gate
+              </span>
+            </div>
+            <p className="muted panel-subtitle">
+              Edit the agent&apos;s research sub-questions before allowing execution to resume with the same
+              checkpointed thread.
+            </p>
+            <div className="plan-grid">
+              {plan.map((p, i) => (
+                <div className="plan-item" key={i}>
+                  <span className="plan-index">Q{i + 1}</span>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    value={p}
+                    onChange={(e) =>
+                      setPlan((old) => old.map((v, j) => (j === i ? e.target.value : v)))
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="row approval-actions">
+              <button
+                className="btn-secondary"
+                onClick={() =>
+                  setPlan((old) => [
+                    ...old,
+                    "Check the latest official primary-source publication and its effective date.",
+                  ])
+                }
+              >
+                Add research question
+              </button>
+              <button className="btn btn-primary" onClick={approve}>
+                Approve and continue
+                <ArrowIcon />
+              </button>
+            </div>
+          </section>
+        )}
+
+        {status === "completed" && jobId && (
+          <section className="panel matrix-panel">
+            <div className="between matrix-header">
+              <div>
+                <span className="eyebrow">AUDIT OUTPUT</span>
+                <h2>Claim verification matrix</h2>
+                <p className="muted panel-subtitle">
+                  {claims.length} claims · {supportedCount} supported · {conflictingCount} conflicting ·{" "}
+                  {unverifiedCount} unverified
+                </p>
+              </div>
+              <div className="action-bar">
+                <a className="btn-secondary export-btn" href={getExportUrl(jobId, "pdf")} download>
+                  <DownloadIcon />
+                  Export PDF
+                </a>
+                <a className="btn-secondary export-btn" href={getExportUrl(jobId, "md")} download>
+                  <DownloadIcon />
+                  Markdown
+                </a>
+                <a className="btn-secondary export-btn" href={getExportUrl(jobId, "json")} download>
+                  <DownloadIcon />
+                  JSON
+                </a>
+                <button type="button" className="btn btn-share" onClick={shareAuditLink}>
+                  <ShareIcon />
+                  {shareCopied ? "Audit link copied" : "Share audit link"}
+                </button>
+              </div>
+            </div>
+
+            {verificationHash && (
+              <div className="provenance-bar">
+                <span className="provenance-label">SHA-256 Provenance</span>
+                <span className="hash-box">{verificationHash}</span>
+                <button className="btn-secondary copy-hash-btn" onClick={copyHash}>
+                  {copiedHash ? "Copied" : "Copy hash"}
+                </button>
+              </div>
+            )}
+
+            <div className="matrix-table-wrap">
+              <table className="matrix-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Verdict</th>
+                    <th>Claim &amp; rationale</th>
+                    <th>Evidence citations</th>
+                    <th>Confidence</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {claims.map((claim, idx) => {
+                    const mathLabel = mathStatusLabel(claim);
+                    const discrepancy =
+                      (claim.math_discrepancies?.length ?? 0) > 0 || mathLabel === "MATH DISCREPANCY";
+                    const confidence =
+                      typeof claim.confidence === "number"
+                        ? Math.max(0, Math.min(100, Math.round(claim.confidence * 100)))
+                        : null;
+                    return (
+                      <tr className={`matrix-row row-${claim.status.toLowerCase()}`} key={idx}>
+                        <td className="cell-index">{String(idx + 1).padStart(2, "0")}</td>
+                        <td className="cell-verdict">
+                          <span className={verdictClass(claim.status)}>
+                            <span className="verdict-dot" />
+                            {claim.status}
+                          </span>
+                          {mathLabel && (
+                            <span className={`math-chip ${discrepancy ? "math-chip-alert" : "math-chip-ok"}`}>
+                              {mathLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td className="cell-claim">
+                          <p className="claim-text">{claim.text}</p>
+                          <p className="claim-rationale">{claim.rationale || claim.explanation}</p>
+                          {mathLabel && (
+                            <div className={`claim-math-summary ${discrepancy ? "claim-math-alert" : "claim-math-ok"}`}>
+                              <b>{mathLabel}</b>
+                              {claim.math_breakdown && claim.math_breakdown.length > 0 && (
+                                <span>{claim.math_breakdown[0]}</span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="cell-citations">
+                          {claim.citations && claim.citations.length > 0 ? (
+                            <div className="citation-list">
+                              {claim.citations.map((cit, cIdx) => {
+                                const isPdfCitation = !!parsePdfCitation(cit);
+                                return isPdfCitation ? (
+                                  <button
+                                    type="button"
+                                    className="pill citation-badge citation-badge-pdf"
+                                    key={cIdx}
+                                    onClick={() => openProof(claim, cit)}
+                                    title="Open Visual Document Proof"
+                                  >
+                                    <span className="citation-text">{cit}</span>
+                                    <span className="citation-proof-hint">Visual proof</span>
+                                  </button>
+                                ) : (
+                                  <span className="pill citation-badge" key={cIdx}>
+                                    {cit}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span className="muted small">No citations</span>
+                          )}
+                        </td>
+                        <td className="cell-confidence">
+                          {confidence !== null ? (
+                            <>
+                              <div className="confidence-meter" aria-hidden="true">
+                                <span
+                                  className={`confidence-fill confidence-${claim.status.toLowerCase()}`}
+                                  style={{ width: `${confidence}%` }}
+                                />
+                              </div>
+                              <span className="confidence-value">{confidence}%</span>
+                            </>
+                          ) : (
+                            <span className="muted small">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {sources.length > 0 && (
+              <div className="sources-section">
+                <div className="between">
+                  <div>
+                    <span className="eyebrow">EVIDENCE VAULT</span>
+                    <h3>Retrieved sources</h3>
+                  </div>
+                  <span className="pill subtle-pill">{sources.length} sources</span>
+                </div>
+                <div className="sources-list">
+                  {sources.map((src) => {
+                    const open = !!expandedSources[src.source_id];
+                    const isPdf = src.source_type === "pdf" || !!src.page_number || !!src.page;
+                    const badge =
+                      src.citation ||
+                      (src.page_number || src.page
+                        ? `[${src.title || "PDF"} · Page ${src.page_number || src.page}]`
+                        : src.url || src.title || src.source_id);
+                    return (
+                      <div className="source-card" key={src.source_id}>
+                        <div className="between">
+                          <div className="row source-row-main">
+                            <span className={`source-type-tag ${isPdf ? "source-type-pdf" : "source-type-web"}`}>
+                              {isPdf ? "PDF" : "WEB"}
+                            </span>
+                            <b className="source-id">{src.source_id}</b>
+                            <span className="pill subtle-pill source-badge">{badge}</span>
+                          </div>
+                          <button
+                            className="btn-secondary btn-compact"
+                            onClick={() =>
+                              setExpandedSources((prev) => ({
+                                ...prev,
+                                [src.source_id]: !prev[src.source_id],
+                              }))
+                            }
+                          >
+                            {open ? "Hide snippet" : "Inspect snippet"}
+                          </button>
+                        </div>
+                        {open && (
+                          <p className="source-excerpt">{src.excerpt || "No excerpt available."}</p>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
-              )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {report && (
+          <section className="panel report-panel">
+            <div className="section-heading">
+              <div>
+                <span className="eyebrow">EXECUTIVE DELIVERABLE</span>
+                <h2>Research report</h2>
+              </div>
+              <span className="pill subtle-pill">Markdown preview</span>
             </div>
-          ))}
+            <article className="report">{report}</article>
+          </section>
+        )}
 
-          {sources.length > 0 && (
-            <div style={{ marginTop: 16 }}>
-              <h3>Retrieved sources</h3>
-              {sources.map((src) => {
-                const open = !!expandedSources[src.source_id];
-                const badge =
-                  src.citation ||
-                  (src.page_number || src.page
-                    ? `[${src.title || "PDF"} · Page ${src.page_number || src.page}]`
-                    : src.url || src.title || src.source_id);
-                return (
-                  <div className="source-card" key={src.source_id}>
-                    <div className="between">
-                      <div className="row">
-                        <b>{src.source_id}</b>
-                        <span className="pill">{badge}</span>
-                      </div>
-                      <button
-                        className="btn-secondary"
-                        onClick={() =>
-                          setExpandedSources((prev) => ({ ...prev, [src.source_id]: !prev[src.source_id] }))
-                        }
-                      >
-                        {open ? "Hide snippet" : "Inspect snippet"}
-                      </button>
-                    </div>
-                    {open && (
-                      <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
-                        {src.excerpt || "No excerpt available."}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {report && (
-        <section className="panel">
-          <h2>Research report</h2>
-          <article className="report">{report}</article>
-        </section>
-      )}
-
-      <p className="muted" style={{ fontSize: 12 }}>
-        Research output is a decision-support draft. Verify primary sources and obtain qualified professional review for
-        legal, financial or procurement decisions.
-      </p>
+        <footer className="footer-note">
+          Research output is a decision-support draft. Verify primary sources and obtain qualified professional review
+          for legal, financial, or procurement decisions.
+        </footer>
+      </main>
 
       {proofTarget && (
         <div className="proof-backdrop" onClick={closeProof}>
@@ -536,7 +1226,7 @@ export default function Home() {
                   {proof ? ` · ${proof.page_width} × ${proof.page_height} pt` : ""}
                 </p>
               </div>
-              <button type="button" className="btn-secondary" onClick={closeProof}>
+              <button type="button" className="btn-secondary btn-compact" onClick={closeProof}>
                 Close
               </button>
             </div>
@@ -545,7 +1235,10 @@ export default function Home() {
               const label = mathStatusLabel(proofTarget.claim);
               return (
                 <div className="row proof-status-row">
-                  <span className={verdictClass(proofTarget.claim.status)}>{proofTarget.claim.status}</span>
+                  <span className={verdictClass(proofTarget.claim.status)}>
+                    <span className="verdict-dot" />
+                    {proofTarget.claim.status}
+                  </span>
                   {label && (
                     <span className={`pill math-pill ${label === "MATH DISCREPANCY" ? "math-pill-alert" : "math-pill-ok"}`}>
                       {label}
@@ -613,10 +1306,12 @@ export default function Home() {
 
                   {primaryChunk && (
                     <div className="proof-excerpt">
-                      <b>Matched paragraph</b>
-                      <span className="pill proof-bbox-pill">
-                        bbox [{primaryChunk.bbox?.map((v) => v.toFixed(1)).join(", ") || "n/a"}]
-                      </span>
+                      <div className="proof-excerpt-head">
+                        <b>Matched paragraph</b>
+                        <span className="pill proof-bbox-pill">
+                          bbox [{primaryChunk.bbox?.map((v) => v.toFixed(1)).join(", ") || "n/a"}]
+                        </span>
+                      </div>
                       <p>{primaryChunk.excerpt}</p>
                     </div>
                   )}
@@ -624,7 +1319,7 @@ export default function Home() {
                   <div className="proof-math">
                     <div className="between">
                       <h3>Deterministic math reconciliation</h3>
-                      <span className="pill">AST-safe · Decimal</span>
+                      <span className="pill subtle-pill">AST-safe · Decimal</span>
                     </div>
                     {breakdown.length === 0 ? (
                       <p className="muted" style={{ margin: "8px 0 0" }}>
@@ -654,6 +1349,6 @@ export default function Home() {
           </aside>
         </div>
       )}
-    </main>
+    </>
   );
 }

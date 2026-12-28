@@ -167,6 +167,27 @@ Example breakdown: *"Arithmetic discrepancy in [annual_report.pdf · Page 3]: Q1
 
 ---
 
+## 🖥️ Executive Dashboard (`frontend/`)
+
+The Next.js home dashboard ships an executive dark-slate SaaS interface (`#0B1120` background, subtle glass borders, crisp system typography) while preserving every existing backend API contract and the Visual Document Proof drawer:
+
+- **Top navigation bar**: Evidentra compass logo, active workspace badge (`org_dev_default` by default, configurable via `NEXT_PUBLIC_CLERK_ORG_ID` / `NEXT_PUBLIC_DEFAULT_ORG_ID`), and a live monthly report quota pill (`used / limit reports`) stored per calendar month in `localStorage` (`evidentra:quota:YYYY-MM`, limit from `NEXT_PUBLIC_MONTHLY_REPORT_QUOTA`, default `25`). Opening a shared audit link is read-only and does not consume quota.
+- **PDF Evidence Upload dropzone**: Drag-and-drop or click-to-browse zone beside the Research Question composer. Supports multiple PDFs, shows removable file chips with chunk counts, uploads through `POST /api/documents`, and passes `document_ids` to `POST /api/research`.
+- **Live Agent Execution Graph**: Horizontal `Planner -> Human Approval -> Web & PDF Research -> Two-Stage Verifier -> Critic Loop -> SHA-256 Synthesizer` pipeline with glowing active/completed node states, status pill, and a collapsible execution log driven by SSE events and job status.
+- **Claim Verification Matrix**: Responsive table with emerald `SUPPORTED`, rose `CONFLICTING`, and amber `UNVERIFIED` verdict pills, deterministic math chips/breakdowns, confidence meters, and clickable `[Document.pdf · Page X]` proof triggers that open the Visual Document Proof drawer.
+- **Executive actions**: 1-click **Export PDF / Markdown / JSON** (`GET /api/jobs/{job_id}/export?format=...`), **Share Audit Link** (`?job=<job_id>`), copyable SHA-256 provenance bar, expandable source vault, and Markdown report preview. Shared `?job=` links hydrate the completed audit on mount.
+
+Frontend environment variables (see `frontend/.env.example`):
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | FastAPI backend base URL |
+| `NEXT_PUBLIC_CLERK_ORG_ID` | — | Active Clerk organization ID shown in the workspace badge |
+| `NEXT_PUBLIC_DEFAULT_ORG_ID` | `org_dev_default` | Fallback workspace badge when Clerk org is not configured |
+| `NEXT_PUBLIC_MONTHLY_REPORT_QUOTA` | `25` | Monthly report quota shown in the top-bar quota pill |
+
+---
+
 ## ⚡ Key Features
 
 - 🧭 **Human-in-the-Loop Research Planning**: FastAPI creates research jobs and pauses LangGraph at `interrupt()` so a reviewer can edit and approve the research plan before execution resumes with the same `thread_id`.
@@ -178,8 +199,8 @@ Example breakdown: *"Arithmetic discrepancy in [annual_report.pdf · Page 3]: Q1
 - 🔁 **Bounded Critic Loop**: A critic reviews verification gaps and triggers at most one targeted follow-up retrieval loop (`max_critic_loops=1`) before synthesis.
 - 🔐 **SHA-256 Provenance**: Computes a canonical tamper-evident hash over `(job_id, thread_id, sorted claims, verdicts, citations)` plus a UTC verification timestamp.
 - 📡 **Reconnectable SSE Event Broker**: Upstash Redis Streams under `evidentra:sse:{job_id}` publish and replay events, with an automatic in-memory fallback for local development.
-- 📊 **Color-Coded Evidence Matrix**: Next.js dashboard renders plan approval, live node events, verdict pills, confidence scores, expandable source snippets, and copyable SHA-256 hashes.
-- 📤 **Executive Report Exports**: One-click `md`, `json`, and `pdf` exports include the verification matrix, exact `[filename · Page X]` / URL citations, and provenance hash.
+- 🖥️ **Executive Dark-Slate Dashboard**: Sticky top bar with compass logo, workspace badge, and live monthly quota pill; drag-and-drop PDF evidence dropzone; animated horizontal agent execution graph; sleek claim verification matrix table with clickable proof badges and confidence meters.
+- 📤 **Executive Report Exports & Sharing**: One-click `md`, `json`, and `pdf` exports include the verification matrix, exact `[filename · Page X]` / URL citations, and provenance hash; Share Audit Link copies a `?job=<job_id>` URL that rehydrates the completed audit.
 - 🔐 **Clerk B2B Auth Wiring**: Deployment config supports `CLERK_JWKS_URL` and `DEV_BYPASS_AUTH=false` for production JWT verification and multi-tenant access.
 - 🧪 **Offline Verification Benchmark**: 30-case benchmark with per-class precision/recall/F1 and unsupported-claim catch-rate reporting.
 
@@ -232,11 +253,11 @@ When `DATABASE_URL` (Supabase PostgreSQL + `pgvector`) is configured and `LLM_PR
 ```bash
 cd frontend
 npm install
-# copy .env.example to .env.local
+copy .env.example .env.local   # Windows (cp on macOS / Linux)
 npm run dev
 ```
 
-Open http://localhost:3000
+Open http://localhost:3000. `.env.local` can optionally set `NEXT_PUBLIC_CLERK_ORG_ID`, `NEXT_PUBLIC_DEFAULT_ORG_ID`, and `NEXT_PUBLIC_MONTHLY_REPORT_QUOTA` for the top-bar workspace badge and quota pill.
 
 ### 3. Local infrastructure
 
