@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ from app.services.languages import (
     list_languages,
     normalize_language_code,
 )
-from app.services.pdf import extract_pdf
+from app.services.pdf import extract_pdf, prewarm_embedder
 from app.services.translator import (
     extract_executive_summary,
     translate_job_payload,
@@ -55,6 +56,13 @@ def _start_job_task(job_id: str, coro) -> asyncio.Task:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Warm the local SentenceTransformer in the background so the first
+    # PDF-aware run doesn't pay the ~17s cold-start model load.
+    threading.Thread(
+        target=prewarm_embedder,
+        name="evidentra-embedder-prewarm",
+        daemon=True,
+    ).start()
     if workflow_module.should_use_postgres_checkpointer():
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 

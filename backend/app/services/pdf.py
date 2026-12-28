@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import re
+import threading
 from typing import Any
 
 import fitz
@@ -9,15 +10,30 @@ from app.core.config import settings
 
 EMBEDDING_DIM = 384
 _EMBEDDER = None
+_EMBEDDER_LOCK = threading.Lock()
 
 
 def _get_embedder():
     global _EMBEDDER
     if _EMBEDDER is None:
-        from sentence_transformers import SentenceTransformer
+        with _EMBEDDER_LOCK:
+            if _EMBEDDER is None:
+                from sentence_transformers import SentenceTransformer
 
-        _EMBEDDER = SentenceTransformer("all-MiniLM-L6-v2")
+                _EMBEDDER = SentenceTransformer("all-MiniLM-L6-v2")
     return _EMBEDDER
+
+
+def prewarm_embedder() -> None:
+    """Load the local embedding model in the background after server startup.
+
+    The first SentenceTransformer load can take ~17s; prewarming prevents that
+    cold-start cost from delaying the first PDF-aware research run.
+    """
+    try:
+        _get_embedder()
+    except Exception:
+        pass
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -295,6 +311,10 @@ def search_pdf_chunks(
     top_k: int = 5,
 ) -> list[dict[str, Any]]:
     """Run hybrid pgvector cosine + lexical retrieval with offline in-memory fallback."""
+    # A job has no indexed PDF chunks unless it has attached documents. Skip
+    # the pgvector connection and embedding-model load entirely in that case.
+    if not document_ids:
+        return []
     if _use_pgvector() and job_id:
         import psycopg
         from pgvector.psycopg import register_vector
