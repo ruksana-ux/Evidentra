@@ -18,6 +18,16 @@ class Settings(BaseSettings):
     redis_url: str = ""
     upload_dir: str = "./storage/uploads"
     max_upload_mb: int = 25
+
+    # Phase 6: Clerk authentication / 3-tier organization RBAC.
+    # DEV_BYPASS_AUTH=true defaults to org_dev_default / org:admin for local
+    # development and the offline test suite. Set false in production to
+    # require verified Clerk session JWTs.
+    dev_bypass_auth: bool = True
+    clerk_jwks_url: str = ""
+    clerk_issuer: str = ""
+    clerk_audience: str = ""
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

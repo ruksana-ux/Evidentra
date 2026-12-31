@@ -799,15 +799,26 @@ def _canonical_pair(claim_fig: Figure, source_fig: Figure) -> tuple[str, str]:
 
 
 def cross_check_claim(
-    claim_text: str, evidence: list[dict[str, Any]]
+    claim_text: str,
+    evidence: list[dict[str, Any]],
+    discrepancy_threshold_inr: float = 1000000.0,
 ) -> dict[str, Any]:
     """Deterministically cross-check a claim's numbers against its evidence.
 
     Returns a JSON-serialisable dictionary with ``checked``, ``status``,
     ``breakdown`` (human-readable deterministic calculations), and
     ``discrepancies``. Arithmetic mismatches and source figure contradictions
-    are recorded as ``MATH_DISCREPANCY`` entries.
+    are recorded as ``MATH_DISCREPANCY`` entries. Each discrepancy is graded
+    against the organization's ₹ threshold: deltas above the threshold are
+    marked ``severity="high"`` / ``high_severity=True``.
     """
+    try:
+        threshold = Decimal(str(discrepancy_threshold_inr))
+    except (InvalidOperation, TypeError, ValueError):
+        threshold = Decimal("1000000")
+    if threshold < 0:
+        threshold = Decimal("0")
+
     claim_figures = extract_figures(claim_text)
     claim_struct = extract_arithmetic_structure(claim_text, claim_figures)
     matched = _matched_evidence(claim_text, evidence)
@@ -975,12 +986,30 @@ def cross_check_claim(
                 }
             )
 
+    # Grade every discrepancy against the organization's ₹ threshold.
+    high_severity = False
+    for issue in discrepancies:
+        magnitude: Decimal | None = None
+        raw_delta = issue.get("delta")
+        if raw_delta is not None:
+            try:
+                magnitude = abs(Decimal(str(raw_delta)))
+            except (InvalidOperation, TypeError, ValueError):
+                magnitude = None
+        severe = magnitude is not None and magnitude > threshold
+        issue["severity"] = "high" if severe else "standard"
+        issue["high_severity"] = severe
+        if severe:
+            high_severity = True
+
     status = "MATH_DISCREPANCY" if discrepancies else ("OK" if breakdowns else "NO_NUMERIC_CLAIMS")
     return {
         "checked": checked or bool(breakdowns),
         "status": status,
         "breakdown": breakdowns,
         "discrepancies": discrepancies,
+        "discrepancy_threshold_inr": float(threshold),
+        "high_severity": high_severity,
     }
 
 
@@ -988,13 +1017,19 @@ def apply_math_cross_check(
     verdict: dict[str, Any],
     claim_text: str,
     evidence: list[dict[str, Any]],
+    discrepancy_threshold_inr: float = 1000000.0,
+    min_sources_per_claim: int = 1,
 ) -> dict[str, Any]:
     """Attach deterministic math results to a verifier verdict.
 
     Any arithmetic mismatch or source figure contradiction overrides the
-    verdict to ``CONFLICTING`` with a ``MATH_DISCREPANCY`` detail.
+    verdict to ``CONFLICTING`` with a ``MATH_DISCREPANCY`` detail. When a
+    discrepancy delta exceeds the organization's ``discrepancy_threshold_inr``
+    the claim and discrepancy are flagged as high severity.
     """
-    result = cross_check_claim(claim_text, evidence)
+    result = cross_check_claim(
+        claim_text, evidence, discrepancy_threshold_inr=discrepancy_threshold_inr
+    )
     updated = dict(verdict)
     updated["math_verification"] = result
     if result["breakdown"]:
@@ -1004,12 +1039,31 @@ def apply_math_cross_check(
         updated["confidence"] = max(float(updated.get("confidence", 0.0)), 0.97)
         updated["detail"] = "MATH_DISCREPANCY"
         updated["math_discrepancies"] = list(result["discrepancies"])
+        high_severity = bool(result.get("high_severity"))
+        if high_severity:
+            try:
+                threshold_label = format_decimal(
+                    Decimal(str(result.get("discrepancy_threshold_inr", discrepancy_threshold_inr)))
+                )
+            except (InvalidOperation, TypeError, ValueError):
+                threshold_label = "1000000"
+            prefix = (
+                "High-severity deterministic math cross-check "
+                f"(discrepancy exceeds ₹{threshold_label} threshold)"
+            )
+            updated["severity"] = "high"
+            updated["math_severity"] = "high"
+            updated["high_severity"] = True
+        else:
+            prefix = "Deterministic math cross-check"
+            updated["math_severity"] = "standard"
+            updated["high_severity"] = False
         math_summary = " ".join(
             str(item.get("detail") or item.get("breakdown") or "")
             for item in result["discrepancies"]
         ).strip()
         existing = str(updated.get("rationale") or updated.get("explanation") or "").strip()
-        combined = f"Deterministic math cross-check: {math_summary}"
+        combined = f"{prefix}: {math_summary}"
         if existing:
             combined = f"{combined} {existing}"
         updated["rationale"] = combined

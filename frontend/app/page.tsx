@@ -6,12 +6,19 @@ import {
   cancelResearch,
   createResearch,
   deleteJob,
+  getAuditLogs,
+  getAuthMe,
   getExportUrl,
+  getOrgSettings,
   getPageProof,
   getResearch,
   shareResearch,
   translateJob,
+  updateOrgSettings,
   uploadDocument,
+  type AuditLogEntry,
+  type AuthMe,
+  type OrgSettings,
   type PageProof,
 } from "@/lib/api";
 import { LANGUAGES, languageLabel, languageOptionLabel } from "@/lib/languages";
@@ -23,6 +30,8 @@ type MathDiscrepancy = {
   metric?: string;
   detail?: string;
   breakdown?: string;
+  severity?: string;
+  high_severity?: boolean;
 };
 type ClaimItem = {
   text: string;
@@ -41,6 +50,11 @@ type ClaimItem = {
   } | null;
   math_breakdown?: string[];
   math_discrepancies?: MathDiscrepancy[];
+  source_count?: number | null;
+  min_sources_required?: number | null;
+  severity?: string | null;
+  math_severity?: string | null;
+  high_severity?: boolean | null;
 };
 type SourceItem = {
   source_id: string;
@@ -366,6 +380,50 @@ function TranslateIcon() {
   );
 }
 
+function ShieldIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="icon-svg" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3.2 19 6v5.4c0 4.3-2.7 7.6-7 9.4-4.3-1.8-7-5.1-7-9.4V6l7-2.8Z" />
+      <path d="m9.2 12.1 2 2 3.6-3.9" />
+    </svg>
+  );
+}
+
+function roleLabel(role?: string | null) {
+  if (!role) return "Unknown role";
+  if (role === "org:admin") return "Admin";
+  if (role === "org:analyst") return "Analyst";
+  if (role === "org:viewer") return "Viewer";
+  return role;
+}
+
+function formatAuditTimestamp(iso?: string) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function formatAuditMetadata(metadata?: Record<string, unknown>) {
+  if (!metadata || Object.keys(metadata).length === 0) return "";
+  const entries = Object.entries(metadata).filter(([, value]) => value !== null && value !== undefined);
+  if (entries.length === 0) return "";
+  return entries
+    .slice(0, 4)
+    .map(([key, value]) => {
+      const raw = typeof value === "string" ? value : JSON.stringify(value);
+      const short = raw.length > 64 ? `${raw.slice(0, 61)}…` : raw;
+      return `${key}: ${short}`;
+    })
+    .join(" · ");
+}
+
 export default function Home() {
   const [question, setQuestion] = useState(
     "Analyse the eligibility, financial requirements, deadlines and risks in this tender. Identify what needs independent verification."
@@ -402,6 +460,24 @@ export default function Home() {
   const [quotaUsed, setQuotaUsed] = useState(0);
   const [simulatedStage, setSimulatedStage] = useState(2);
   const [cancelling, setCancelling] = useState(false);
+  // Phase 6: Workspace Governance & Policies drawer state.
+  const [govOpen, setGovOpen] = useState(false);
+  const [authMe, setAuthMe] = useState<AuthMe | null>(null);
+  const [orgSettings, setOrgSettings] = useState<OrgSettings | null>(null);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [govLoading, setGovLoading] = useState(false);
+  const [govSaving, setGovSaving] = useState(false);
+  const [govError, setGovError] = useState("");
+  const [govNotice, setGovNotice] = useState("");
+  const [planTier, setPlanTier] = useState("free");
+  const [thresholdInr, setThresholdInr] = useState("1000000");
+  const [minSources, setMinSources] = useState("1");
+  const [requireAdminApproval, setRequireAdminApproval] = useState(false);
+  const [zeroRetention, setZeroRetention] = useState(false);
+  const [brandName, setBrandName] = useState("");
+  const [brandColor, setBrandColor] = useState("#6366F1");
+  const [logoUrl, setLogoUrl] = useState("");
+  const [auditActionFilter, setAuditActionFilter] = useState("all");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const countedJobsRef = useRef<Set<string>>(new Set());
@@ -421,6 +497,15 @@ export default function Home() {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!govOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setGovOpen(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [govOpen]);
 
   function markReportUsed(completedJobId: string) {
     if (!completedJobId || countedJobsRef.current.has(completedJobId)) return;
@@ -878,6 +963,93 @@ export default function Home() {
     }
   }
 
+  function applySettingsToForm(settingsData: OrgSettings) {
+    setPlanTier(settingsData.plan_tier || "free");
+    setThresholdInr(String(settingsData.discrepancy_threshold_inr ?? 1000000));
+    setMinSources(String(settingsData.min_sources_per_claim ?? 1));
+    setRequireAdminApproval(Boolean(settingsData.require_admin_plan_approval));
+    setZeroRetention(Boolean(settingsData.zero_retention_default));
+    setBrandName(settingsData.brand_name || "");
+    setBrandColor(settingsData.brand_color || "#6366F1");
+    setLogoUrl(settingsData.logo_url || "");
+  }
+
+  async function loadGovernance() {
+    setGovLoading(true);
+    setGovError("");
+    try {
+      const [settingsData, logsData, me] = await Promise.all([
+        getOrgSettings(),
+        getAuditLogs(60),
+        getAuthMe().catch(() => null),
+      ]);
+      setOrgSettings(settingsData);
+      applySettingsToForm(settingsData);
+      setAuditLogs(logsData.logs || []);
+      setAuthMe(me);
+    } catch (e) {
+      setGovError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGovLoading(false);
+    }
+  }
+
+  function openGovernancePanel() {
+    setGovOpen(true);
+    setGovNotice("");
+    setGovError("");
+    void loadGovernance();
+  }
+
+  async function refreshAuditLogs() {
+    try {
+      const logsData = await getAuditLogs(60);
+      setAuditLogs(logsData.logs || []);
+    } catch (e) {
+      setGovError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function saveGovernance() {
+    if (govSaving || !orgSettings) return;
+    setGovSaving(true);
+    setGovError("");
+    setGovNotice("");
+    const threshold = Number(thresholdInr);
+    const sources = Number(minSources);
+    if (!Number.isFinite(threshold) || threshold < 0) {
+      setGovError("Discrepancy threshold must be a non-negative number (INR).");
+      setGovSaving(false);
+      return;
+    }
+    if (!Number.isInteger(sources) || sources < 1 || sources > 20) {
+      setGovError("Minimum sources per claim must be a whole number between 1 and 20.");
+      setGovSaving(false);
+      return;
+    }
+    try {
+      const updated = await updateOrgSettings({
+        plan_tier: planTier || "free",
+        discrepancy_threshold_inr: threshold,
+        min_sources_per_claim: sources,
+        require_admin_plan_approval: requireAdminApproval,
+        zero_retention_default: zeroRetention,
+        brand_name: brandName.trim() || null,
+        brand_color: brandColor.trim() || "#6366F1",
+        logo_url: logoUrl.trim() || null,
+      });
+      setOrgSettings(updated);
+      applySettingsToForm(updated);
+      setGovNotice("Governance policies saved. New research runs will enforce these policies.");
+      showToast("Workspace policies updated");
+      await refreshAuditLogs();
+    } catch (e) {
+      setGovError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGovSaving(false);
+    }
+  }
+
   async function translateCurrentReport() {
     if (!jobId || translating || status !== "completed") return;
     setTranslating(true);
@@ -907,6 +1079,14 @@ export default function Home() {
   const supportedCount = claims.filter((claim) => claim.status === "SUPPORTED").length;
   const conflictingCount = claims.filter((claim) => claim.status === "CONFLICTING").length;
   const unverifiedCount = claims.filter((claim) => claim.status === "UNVERIFIED").length;
+  const canEditGovernance = !authMe || authMe.is_admin;
+  const activeRole = authMe?.org_role || "";
+  const activeOrgId = orgSettings?.org_id || authMe?.org_id || WORKSPACE_ORG;
+  const filteredAuditLogs =
+    auditActionFilter === "all"
+      ? auditLogs
+      : auditLogs.filter((entry) => entry.action === auditActionFilter);
+  const auditActionOptions = Array.from(new Set(auditLogs.map((entry) => entry.action))).sort();
   const isJobActive =
     Boolean(jobId) &&
     ["planning", "awaiting_approval", "running", "verifying", "synthesizing"].includes(status);
@@ -936,6 +1116,17 @@ export default function Home() {
                 <path d="m4 6 4 4 4-4" />
               </svg>
             </div>
+
+            <button
+              type="button"
+              className="governance-trigger"
+              onClick={openGovernancePanel}
+              title="Workspace Governance & Policies"
+              aria-haspopup="dialog"
+            >
+              <ShieldIcon />
+              <span>Governance</span>
+            </button>
 
             <div className="quota-pill" title={`${quotaUsed} of ${MONTHLY_QUOTA_LIMIT} monthly reports used`}>
               <span className="quota-dot" />
@@ -1666,6 +1857,304 @@ export default function Home() {
                 </>
               );
             })()}
+          </aside>
+        </div>
+      )}
+
+      {govOpen && (
+        <div className="proof-backdrop governance-backdrop" onClick={() => setGovOpen(false)}>
+          <aside
+            className="proof-drawer governance-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Workspace Governance & Policies"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="proof-header">
+              <div>
+                <span className="pill proof-kicker">WORKSPACE GOVERNANCE &amp; POLICIES</span>
+                <h2>Security &amp; verification controls</h2>
+                <p className="muted governance-subtitle">
+                  Tenant-scoped PostgreSQL RLS · Clerk 3-tier RBAC · immutable audit trail
+                </p>
+              </div>
+              <button type="button" className="btn-secondary btn-compact" onClick={() => setGovOpen(false)}>
+                Close
+              </button>
+            </div>
+
+            <div className="gov-identity">
+              <div className="gov-identity-item">
+                <span className="meta-label">Organization</span>
+                <strong>{activeOrgId}</strong>
+              </div>
+              <div className="gov-identity-item">
+                <span className="meta-label">Your role</span>
+                <span className={`gov-role ${canEditGovernance ? "gov-role-admin" : "gov-role-restricted"}`}>
+                  {roleLabel(activeRole)}
+                  {activeRole ? ` · ${activeRole}` : ""}
+                </span>
+              </div>
+              <div className="gov-identity-item">
+                <span className="meta-label">Plan</span>
+                <strong>{orgSettings?.plan_tier || "free"}</strong>
+              </div>
+              <div className="gov-identity-item">
+                <span className="meta-label">Audits this cycle</span>
+                <strong>
+                  {orgSettings?.audits_used_this_cycle ?? 0} / {orgSettings?.monthly_audit_limit ?? 25}
+                </strong>
+              </div>
+            </div>
+
+            {govLoading && <p className="muted gov-loading">Loading workspace policies and audit trail…</p>}
+            {govError && (
+              <p className="gov-error" role="alert">
+                {govError}
+              </p>
+            )}
+            {govNotice && (
+              <p className="gov-notice" role="status">
+                {govNotice}
+              </p>
+            )}
+            {!canEditGovernance && !govLoading && (
+              <p className="gov-readonly-note">
+                You are signed in as {roleLabel(activeRole)}. Governance settings are read-only; ask an
+                <code> org:admin </code> to make changes.
+              </p>
+            )}
+
+            <section className="gov-section">
+              <div className="between">
+                <h3>Verification policies</h3>
+                <span className="pill subtle-pill">Applied to new runs</span>
+              </div>
+              <div className="gov-grid">
+                <div className="gov-field">
+                  <label className="field-label" htmlFor="gov-plan-tier">
+                    Plan tier
+                  </label>
+                  <select
+                    id="gov-plan-tier"
+                    className="input select-input"
+                    value={planTier}
+                    onChange={(e) => setPlanTier(e.target.value)}
+                    disabled={!canEditGovernance}
+                  >
+                    <option value="free">Free</option>
+                    <option value="pro">Pro</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </div>
+                <div className="gov-field">
+                  <label className="field-label" htmlFor="gov-threshold">
+                    High-severity discrepancy threshold (₹)
+                  </label>
+                  <input
+                    id="gov-threshold"
+                    type="number"
+                    min={0}
+                    step="1000"
+                    className="input"
+                    value={thresholdInr}
+                    onChange={(e) => setThresholdInr(e.target.value)}
+                    disabled={!canEditGovernance}
+                  />
+                  <span className="gov-hint">
+                    Math conflicts above this delta are flagged high-severity CONFLICTING.
+                  </span>
+                </div>
+                <div className="gov-field">
+                  <label className="field-label" htmlFor="gov-min-sources">
+                    Minimum sources per claim
+                  </label>
+                  <input
+                    id="gov-min-sources"
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={1}
+                    className="input"
+                    value={minSources}
+                    onChange={(e) => setMinSources(e.target.value)}
+                    disabled={!canEditGovernance}
+                  />
+                  <span className="gov-hint">
+                    Claims with fewer distinct sources remain UNVERIFIED.
+                  </span>
+                </div>
+              </div>
+
+              <div className="gov-toggles">
+                <label className={`gov-toggle ${!canEditGovernance ? "gov-toggle-disabled" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={requireAdminApproval}
+                    onChange={(e) => setRequireAdminApproval(e.target.checked)}
+                    disabled={!canEditGovernance}
+                  />
+                  <span>
+                    <strong>Require org:admin plan approval</strong>
+                    <small>Analysts can launch runs but only admins can approve research plans.</small>
+                  </span>
+                </label>
+                <label className={`gov-toggle ${!canEditGovernance ? "gov-toggle-disabled" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={zeroRetention}
+                    onChange={(e) => setZeroRetention(e.target.checked)}
+                    disabled={!canEditGovernance}
+                  />
+                  <span>
+                    <strong>Zero-retention by default</strong>
+                    <small>Do not persist tenant content beyond the active verification cycle.</small>
+                  </span>
+                </label>
+              </div>
+            </section>
+
+            <section className="gov-section">
+              <div className="between">
+                <h3>Workspace branding</h3>
+                <span className="pill subtle-pill">White-label reports</span>
+              </div>
+              <div className="gov-grid">
+                <div className="gov-field">
+                  <label className="field-label" htmlFor="gov-brand-name">
+                    Brand name
+                  </label>
+                  <input
+                    id="gov-brand-name"
+                    className="input"
+                    value={brandName}
+                    onChange={(e) => setBrandName(e.target.value)}
+                    placeholder="Evidentra"
+                    disabled={!canEditGovernance}
+                  />
+                </div>
+                <div className="gov-field">
+                  <label className="field-label" htmlFor="gov-brand-color">
+                    Brand color
+                  </label>
+                  <div className="gov-color-row">
+                    <input
+                      type="color"
+                      className="gov-color-swatch"
+                      value={/^#[0-9a-fA-F]{6}$/.test(brandColor) ? brandColor : "#6366F1"}
+                      onChange={(e) => setBrandColor(e.target.value)}
+                      disabled={!canEditGovernance}
+                      aria-label="Brand color picker"
+                    />
+                    <input
+                      id="gov-brand-color"
+                      className="input"
+                      value={brandColor}
+                      onChange={(e) => setBrandColor(e.target.value)}
+                      placeholder="#6366F1"
+                      disabled={!canEditGovernance}
+                    />
+                  </div>
+                </div>
+                <div className="gov-field gov-field-wide">
+                  <label className="field-label" htmlFor="gov-logo-url">
+                    Logo URL
+                  </label>
+                  <input
+                    id="gov-logo-url"
+                    className="input"
+                    value={logoUrl}
+                    onChange={(e) => setLogoUrl(e.target.value)}
+                    placeholder="https://cdn.example.com/logo.svg"
+                    disabled={!canEditGovernance}
+                  />
+                </div>
+              </div>
+              <div className="gov-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={saveGovernance}
+                  disabled={govSaving || govLoading || !canEditGovernance || !orgSettings}
+                >
+                  {govSaving ? "Saving policies…" : "Save governance policies"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadGovernance()}
+                  disabled={govLoading}
+                >
+                  {govLoading ? "Refreshing…" : "Reload"}
+                </button>
+                {orgSettings?.updated_at && (
+                  <span className="gov-updated">Updated {formatAuditTimestamp(orgSettings.updated_at)}</span>
+                )}
+              </div>
+            </section>
+
+            <section className="gov-section">
+              <div className="between">
+                <div>
+                  <h3>Immutable audit trail</h3>
+                  <p className="muted gov-section-sub">Append-only tenant event log · newest first</p>
+                </div>
+                <div className="gov-audit-controls">
+                  <select
+                    className="input select-input select-compact"
+                    value={auditActionFilter}
+                    onChange={(e) => setAuditActionFilter(e.target.value)}
+                    aria-label="Filter audit log by action"
+                  >
+                    <option value="all">All actions</option>
+                    {auditActionOptions.map((action) => (
+                      <option key={action} value={action}>
+                        {action}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    onClick={() => void refreshAuditLogs()}
+                  >
+                    Refresh
+                  </button>
+                </div>
+              </div>
+              {filteredAuditLogs.length === 0 ? (
+                <p className="muted gov-empty">No audit events recorded for this filter yet.</p>
+              ) : (
+                <ul className="gov-audit-list">
+                  {filteredAuditLogs.map((entry) => {
+                    const meta = formatAuditMetadata(entry.metadata);
+                    return (
+                      <li className="gov-audit-item" key={entry.id}>
+                        <div className="gov-audit-head">
+                          <span className="gov-audit-action">{entry.action}</span>
+                          <span className="gov-audit-time">{formatAuditTimestamp(entry.created_at)}</span>
+                        </div>
+                        <div className="gov-audit-meta">
+                          <span>{entry.actor_user_id || "system"}</span>
+                          <span className="gov-audit-dot" aria-hidden="true" />
+                          <span>{roleLabel(entry.actor_role)}</span>
+                          {entry.resource_id && (
+                            <>
+                              <span className="gov-audit-dot" aria-hidden="true" />
+                              <code>
+                                {entry.resource_id.slice(0, 12)}
+                                {entry.resource_id.length > 12 ? "…" : ""}
+                              </code>
+                            </>
+                          )}
+                        </div>
+                        {meta && <div className="gov-audit-detail">{meta}</div>}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </aside>
         </div>
       )}

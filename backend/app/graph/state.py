@@ -6,8 +6,12 @@ class ResearchState(TypedDict):
     research_id: str
     question: str
     scope: str
+    org_id: NotRequired[str]
     target_language: NotRequired[str]
     document_ids: NotRequired[list[str]]
+    # Per-organization verification policies (Phase 6).
+    min_sources_per_claim: NotRequired[int]
+    discrepancy_threshold_inr: NotRequired[float]
     # Monotonic deadline (seconds) shared by post-approval nodes so a stalled
     # provider cannot push the whole run past the 20s completion budget.
     post_approval_deadline: NotRequired[float]

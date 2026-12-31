@@ -56,10 +56,11 @@ def pdf_researcher_node(state):
 
     doc_ids = state.get("document_ids", [])
     job_id = state.get("research_id")
+    org_id = state.get("org_id")
     for doc_id in doc_ids:
         chunks = DOCUMENT_STORE.get(doc_id, [])
         if chunks and job_id:
-            index_pdf_chunks(job_id, doc_id, chunks)
+            index_pdf_chunks(job_id, doc_id, chunks, org_id=org_id)
 
     evidence = search_pdf_chunks(
         job_id=job_id,
@@ -67,6 +68,7 @@ def pdf_researcher_node(state):
         query=state.get("question", ""),
         chunks_by_doc=DOCUMENT_STORE,
         top_k=8,
+        org_id=org_id,
     )
     return {
         "pdf_evidence": evidence,
@@ -81,10 +83,41 @@ def pdf_researcher_node(state):
     }
 
 
+def _org_verification_policy(state) -> tuple[int, float]:
+    """Resolve the org's minimum-source and ₹ discrepancy threshold policy.
+
+    Values explicitly present in graph state win; otherwise fall back to the
+    persisted organization settings for ``state["org_id"]``.
+    """
+    min_sources = state.get("min_sources_per_claim")
+    threshold = state.get("discrepancy_threshold_inr")
+    if (min_sources is None or threshold is None) and state.get("org_id"):
+        try:
+            from app.db.store import get_org_settings
+
+            org_settings = get_org_settings(state.get("org_id"))
+            if min_sources is None:
+                min_sources = org_settings.get("min_sources_per_claim", 1)
+            if threshold is None:
+                threshold = org_settings.get("discrepancy_threshold_inr", 1000000.0)
+        except Exception:
+            pass
+    try:
+        min_sources_value = max(1, int(min_sources if min_sources is not None else 1))
+    except (TypeError, ValueError):
+        min_sources_value = 1
+    try:
+        threshold_value = max(0.0, float(threshold if threshold is not None else 1000000.0))
+    except (TypeError, ValueError):
+        threshold_value = 1000000.0
+    return min_sources_value, threshold_value
+
+
 def verifier_node(state):
     evidence = state.get("web_evidence", []) + state.get("pdf_evidence", [])
     target_claim = state.get("target_claim") or state.get("claim_text") or state.get("claim")
     llm_deadline = state.get("post_approval_deadline")
+    min_sources_per_claim, discrepancy_threshold_inr = _org_verification_policy(state)
     if target_claim:
         claims = [
             score_claim_entailment(
@@ -92,6 +125,8 @@ def verifier_node(state):
                 evidence,
                 use_llm=state.get("use_llm"),
                 llm_deadline=llm_deadline,
+                min_sources_per_claim=min_sources_per_claim,
+                discrepancy_threshold_inr=discrepancy_threshold_inr,
             )
         ]
     else:
@@ -99,6 +134,8 @@ def verifier_node(state):
             evidence,
             use_llm=state.get("use_llm"),
             llm_deadline=llm_deadline,
+            min_sources_per_claim=min_sources_per_claim,
+            discrepancy_threshold_inr=discrepancy_threshold_inr,
         )
     return {
         "claims": claims,
@@ -180,6 +217,7 @@ def follow_up_research_node(state):
         query=query,
         chunks_by_doc=DOCUMENT_STORE,
         top_k=4,
+        org_id=state.get("org_id"),
     )
     for item in pdf_hits:
         if item.get("source_id") not in seen_pdf:

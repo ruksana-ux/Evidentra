@@ -266,11 +266,69 @@ def _llm_adjudicate(
         return None
 
 
+def apply_min_sources_policy(
+    verdict: dict[str, Any], min_sources_per_claim: int = 1
+) -> dict[str, Any]:
+    """Enforce the organization's minimum independent-source policy.
+
+    Claims supported by fewer distinct sources than ``min_sources_per_claim``
+    cannot be SUPPORTED/CONFLICTING and remain ``UNVERIFIED`` with an explicit
+    policy rationale and ``INSUFFICIENT_SOURCES`` detail.
+    """
+    source_ids = {
+        str(item).strip()
+        for item in (verdict.get("evidence_ids") or [])
+        if str(item).strip()
+    }
+    if not source_ids:
+        source_ids = {
+            str(item).strip()
+            for item in (verdict.get("citations") or [])
+            if str(item).strip()
+        }
+    source_count = len(source_ids)
+    try:
+        required = max(1, int(min_sources_per_claim or 1))
+    except (TypeError, ValueError):
+        required = 1
+
+    updated = dict(verdict)
+    updated["source_count"] = source_count
+    updated["min_sources_required"] = required
+    if source_count >= required:
+        return updated
+
+    existing_status = str(updated.get("status", "UNVERIFIED")).upper()
+    if required <= 1 and source_count == 0 and existing_status == "UNVERIFIED":
+        # Preserve legacy deterministic rationale for the default policy when
+        # the claim was already unverifiable due to missing evidence.
+        return updated
+
+    policy_note = (
+        f"Organization policy requires at least {required} independent source(s) per claim; "
+        f"only {source_count} distinct source(s) support this claim. Status remains UNVERIFIED."
+    )
+    existing = str(updated.get("rationale") or updated.get("explanation") or "").strip()
+    combined = f"{policy_note} {existing}".strip()
+    try:
+        confidence = min(float(updated.get("confidence", 0.0) or 0.0), 0.35)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    updated["status"] = "UNVERIFIED"
+    updated["confidence"] = round(confidence, 2)
+    updated["detail"] = "INSUFFICIENT_SOURCES"
+    updated["rationale"] = combined
+    updated["explanation"] = combined
+    return updated
+
+
 def score_claim_entailment(
     claim_text: str,
     evidence: list[dict[str, Any]],
     use_llm: bool | None = None,
     llm_deadline: float | None = None,
+    min_sources_per_claim: int = 1,
+    discrepancy_threshold_inr: float = 1000000.0,
     _manage_circuit: bool = True,
 ) -> dict[str, Any]:
     """Stage 2: Verify an atomic claim deterministically or with live LLM adjudication."""
@@ -293,14 +351,24 @@ def score_claim_entailment(
                 _LLM_DEADLINE.reset(deadline_token)
     # Deterministic numerical/financial cross-check always runs last so
     # arithmetic mismatches or source-figure contradictions cannot be
-    # overridden by probabilistic adjudication.
-    return apply_math_cross_check(verdict, claim_text, evidence)
+    # overridden by probabilistic adjudication. Org custom policies (₹
+    # discrepancy threshold + minimum source count) are applied with it.
+    checked = apply_math_cross_check(
+        verdict,
+        claim_text,
+        evidence,
+        discrepancy_threshold_inr=discrepancy_threshold_inr,
+        min_sources_per_claim=min_sources_per_claim,
+    )
+    return apply_min_sources_policy(checked, min_sources_per_claim)
 
 
 def verify_evidence(
     evidence: list[dict[str, Any]],
     use_llm: bool | None = None,
     llm_deadline: float | None = None,
+    min_sources_per_claim: int = 1,
+    discrepancy_threshold_inr: float = 1000000.0,
 ) -> list[dict[str, Any]]:
     """Run two-stage decomposition + entailment verification over retrieved evidence."""
     atomic_claims = decompose_findings(evidence)
@@ -325,6 +393,8 @@ def verify_evidence(
                 claim,
                 evidence,
                 use_llm=use_llm,
+                min_sources_per_claim=min_sources_per_claim,
+                discrepancy_threshold_inr=discrepancy_threshold_inr,
                 _manage_circuit=False,
             )
             for claim in atomic_claims

@@ -213,18 +213,36 @@ def _use_pgvector() -> bool:
     return bool((settings.database_url or "").strip()) and (settings.llm_provider or "demo").lower() != "demo"
 
 
-def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]) -> int:
-    """Persist PDF chunks, bbox metadata and 384-dim embeddings into pgvector."""
+def index_pdf_chunks(
+    job_id: str,
+    document_id: str,
+    chunks: list[dict[str, Any]],
+    org_id: str | None = None,
+) -> int:
+    """Persist PDF chunks, bbox metadata and 384-dim embeddings into pgvector.
+
+    Every statement runs inside a tenant transaction with the PostgreSQL RLS
+    GUC ``app.current_org_id`` bound, and each row is tagged with ``org_id`` so
+    FORCE ROW LEVEL SECURITY never leaks or rejects cross-tenant vectors.
+    """
     if not chunks:
         return 0
     if not _use_pgvector():
         return len(chunks)
 
-    import psycopg
     from pgvector.psycopg import register_vector
 
+    from app.db.session import ensure_org_schema, tenant_session
+    from app.db.store import normalize_org_id
+
+    org = normalize_org_id(org_id)
     embeddings = embed_texts([c["excerpt"] for c in chunks])
-    with psycopg.connect(settings.database_url) as conn:
+
+    # Step 1: ensure the chunks table + columns exist (autocommitted before
+    # RLS policies are applied to a freshly created table).
+    with tenant_session(org) as conn:
+        if conn is None:
+            return len(chunks)
         register_vector(conn)
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
@@ -232,6 +250,7 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                 f"""
                 CREATE TABLE IF NOT EXISTS document_chunks (
                     id bigserial PRIMARY KEY,
+                    org_id TEXT NOT NULL DEFAULT 'org_dev_default',
                     job_id text NOT NULL,
                     document_id text NOT NULL,
                     source_id text NOT NULL,
@@ -250,7 +269,10 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                 );
                 """
             )
-            # Upgrade existing deployments that predate bbox metadata.
+            # Upgrade existing deployments that predate bbox/org metadata.
+            cur.execute(
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS org_id TEXT NOT NULL DEFAULT 'org_dev_default';"
+            )
             cur.execute(
                 "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;"
             )
@@ -266,20 +288,37 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_document_chunks_job_id ON document_chunks (job_id);"
             )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_document_chunks_org_id ON document_chunks (org_id);"
+            )
+
+    # Step 2: idempotently apply tenant RLS policies now that the table exists.
+    try:
+        ensure_org_schema(force=True)
+    except Exception:
+        pass
+
+    # Step 3: insert rows inside an RLS-scoped transaction tagged with org_id.
+    with tenant_session(org) as conn:
+        if conn is None:
+            return len(chunks)
+        register_vector(conn)
+        with conn.cursor() as cur:
             for chunk, vec in zip(chunks, embeddings):
                 cur.execute(
                     """
                     INSERT INTO document_chunks (
-                        job_id, document_id, source_id, filename, page_number,
+                        org_id, job_id, document_id, source_id, filename, page_number,
                         paragraph_index, chunk_index, char_start, char_end,
                         bbox, normalized_bbox, page_width, page_height,
                         content, embedding
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s::jsonb, %s::jsonb, %s, %s, %s, %s
                     )
                     """,
                     (
+                        org,
                         job_id,
                         document_id,
                         chunk["source_id"],
@@ -299,7 +338,6 @@ def index_pdf_chunks(job_id: str, document_id: str, chunks: list[dict[str, Any]]
                         vec,
                     ),
                 )
-        conn.commit()
     return len(chunks)
 
 
@@ -309,6 +347,7 @@ def search_pdf_chunks(
     query: str,
     chunks_by_doc: dict[str, list[dict[str, Any]]] | None = None,
     top_k: int = 5,
+    org_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run hybrid pgvector cosine + lexical retrieval with offline in-memory fallback."""
     # A job has no indexed PDF chunks unless it has attached documents. Skip
@@ -316,67 +355,80 @@ def search_pdf_chunks(
     if not document_ids:
         return []
     if _use_pgvector() and job_id:
-        import psycopg
-        from pgvector.psycopg import register_vector
+        try:
+            from pgvector.psycopg import register_vector
 
-        query_vec = embed_texts([query])[0]
-        terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 2]
-        like_pattern = f"%{terms[0]}%" if terms else "%"
+            from app.db.session import tenant_session
+            from app.db.store import normalize_org_id
 
-        with psycopg.connect(settings.database_url) as conn:
-            register_vector(conn)
-            with conn.cursor() as cur:
-                # Ensure bbox metadata columns exist on databases created
-                # before Phase 6 (search can run before any new chunk is indexed).
-                cur.execute(
-                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;"
-                )
-                cur.execute(
-                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS normalized_bbox jsonb;"
-                )
-                cur.execute(
-                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_width double precision;"
-                )
-                cur.execute(
-                    "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_height double precision;"
-                )
-                cur.execute(
-                    """
-                    SELECT source_id, filename, page_number, paragraph_index,
-                           chunk_index, char_start, char_end, content,
-                           bbox, normalized_bbox, page_width, page_height,
-                           (1 - (embedding <=> %s::vector)) +
-                           CASE WHEN content ILIKE %s THEN 0.15 ELSE 0.0 END AS score
-                    FROM document_chunks
-                    WHERE job_id = %s
-                    ORDER BY score DESC
-                    LIMIT %s
-                    """,
-                    (query_vec, like_pattern, job_id, top_k),
-                )
-                rows = cur.fetchall()
-        return [
-            {
-                "source_id": row[0],
-                "title": row[1],
-                "url": None,
-                "page": row[2],
-                "page_number": row[2],
-                "paragraph_index": row[3],
-                "chunk_index": row[4],
-                "char_start": row[5],
-                "char_end": row[6],
-                "citation": f"[{row[1]} · Page {row[2]}]",
-                "excerpt": row[7],
-                "bbox": row[8],
-                "normalized_bbox": row[9],
-                "page_width": row[10],
-                "page_height": row[11],
-                "score": float(row[12]),
-                "source_type": "pdf",
-            }
-            for row in rows
-        ]
+            org = normalize_org_id(org_id)
+            query_vec = embed_texts([query])[0]
+            terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 2]
+            like_pattern = f"%{terms[0]}%" if terms else "%"
+
+            with tenant_session(org) as conn:
+                if conn is None:
+                    raise RuntimeError("Database session unavailable")
+                register_vector(conn)
+                with conn.cursor() as cur:
+                    # Ensure bbox/org metadata columns exist on databases created
+                    # before Phase 6 (search can run before any new chunk is indexed).
+                    cur.execute(
+                        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS org_id TEXT NOT NULL DEFAULT 'org_dev_default';"
+                    )
+                    cur.execute(
+                        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS bbox jsonb;"
+                    )
+                    cur.execute(
+                        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS normalized_bbox jsonb;"
+                    )
+                    cur.execute(
+                        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_width double precision;"
+                    )
+                    cur.execute(
+                        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS page_height double precision;"
+                    )
+                    cur.execute(
+                        """
+                        SELECT source_id, filename, page_number, paragraph_index,
+                               chunk_index, char_start, char_end, content,
+                               bbox, normalized_bbox, page_width, page_height,
+                               (1 - (embedding <=> %s::vector)) +
+                               CASE WHEN content ILIKE %s THEN 0.15 ELSE 0.0 END AS score
+                        FROM document_chunks
+                        WHERE job_id = %s AND org_id = %s
+                        ORDER BY score DESC
+                        LIMIT %s
+                        """,
+                        (query_vec, like_pattern, job_id, org, top_k),
+                    )
+                    rows = cur.fetchall()
+            return [
+                {
+                    "source_id": row[0],
+                    "title": row[1],
+                    "url": None,
+                    "page": row[2],
+                    "page_number": row[2],
+                    "paragraph_index": row[3],
+                    "chunk_index": row[4],
+                    "char_start": row[5],
+                    "char_end": row[6],
+                    "citation": f"[{row[1]} · Page {row[2]}]",
+                    "excerpt": row[7],
+                    "bbox": row[8],
+                    "normalized_bbox": row[9],
+                    "page_width": row[10],
+                    "page_height": row[11],
+                    "score": float(row[12]),
+                    "source_type": "pdf",
+                }
+                for row in rows
+            ]
+        except Exception:
+            # Degrade to the deterministic in-memory lexical fallback when the
+            # tenant-scoped pgvector query cannot run.
+            pass
 
     # Offline deterministic hybrid lexical + term-overlap fallback
     pool: list[dict[str, Any]] = []

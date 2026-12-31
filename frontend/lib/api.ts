@@ -133,4 +133,90 @@ export function getExportUrl(id: string, format: "md" | "pdf" | "json") {
   return `${API}/api/jobs/${id}/export?format=${format}`;
 }
 
+export type OrgSettings = {
+  org_id: string;
+  plan_tier: string;
+  monthly_audit_limit: number;
+  audits_used_this_cycle: number;
+  discrepancy_threshold_inr: number;
+  min_sources_per_claim: number;
+  require_admin_plan_approval: boolean;
+  brand_name: string | null;
+  brand_color: string | null;
+  logo_url: string | null;
+  zero_retention_default: boolean;
+  updated_at?: string;
+};
+
+export type OrgSettingsUpdate = Partial<
+  Omit<OrgSettings, "org_id" | "updated_at">
+>;
+
+export type AuditLogEntry = {
+  id: string;
+  org_id: string;
+  actor_user_id?: string | null;
+  actor_role?: string | null;
+  action: string;
+  resource_id?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+};
+
+export type AuthMe = {
+  user_id: string;
+  org_id: string;
+  org_role: string;
+  is_admin: boolean;
+  is_analyst: boolean;
+  is_viewer: boolean;
+};
+
+async function failWithDetail(res: Response): Promise<never> {
+  const raw = await res.text();
+  let message = raw;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.detail === "string") message = parsed.detail;
+  } catch {
+    // Keep the raw response text when it is not JSON.
+  }
+  throw new Error(message || `Request failed (${res.status})`);
+}
+
+export async function getOrgSettings(): Promise<OrgSettings> {
+  const res = await fetch(`${API}/api/org/settings`);
+  if (!res.ok) await failWithDetail(res);
+  return res.json();
+}
+
+export async function updateOrgSettings(
+  updates: OrgSettingsUpdate
+): Promise<OrgSettings> {
+  const res = await fetch(`${API}/api/org/settings`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates),
+  });
+  if (!res.ok) await failWithDetail(res);
+  return res.json();
+}
+
+export async function getAuditLogs(
+  limit: number = 50,
+  action?: string
+): Promise<{ org_id: string; count: number; logs: AuditLogEntry[] }> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (action) params.set("action", action);
+  const res = await fetch(`${API}/api/org/audit-logs?${params.toString()}`);
+  if (!res.ok) await failWithDetail(res);
+  return res.json();
+}
+
+export async function getAuthMe(): Promise<AuthMe> {
+  const res = await fetch(`${API}/api/auth/me`);
+  if (!res.ok) await failWithDetail(res);
+  return res.json();
+}
+
 export { API };

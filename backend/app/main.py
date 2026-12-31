@@ -9,14 +9,34 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import fitz
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from langgraph.types import Command
 
+from app.auth import (
+    AuthContext,
+    get_current_user,
+    require_admin,
+    require_analyst,
+    require_viewer,
+)
 from app.core.config import settings
+from app.db.session import ensure_org_schema
+from app.db.store import (
+    get_org_settings,
+    list_audit_logs,
+    normalize_org_id,
+    record_audit_log,
+    update_org_settings,
+)
 import app.graph.workflow as workflow_module
-from app.schemas.research import PlanApproval, ResearchCreate, TranslationRequest
+from app.schemas.research import (
+    OrgSettingsUpdate,
+    PlanApproval,
+    ResearchCreate,
+    TranslationRequest,
+)
 from app.services.events import TERMINAL_STATUSES, event_broker
 from app.services.export import (
     render_json_audit_trail,
@@ -42,6 +62,22 @@ DOCUMENT_META: dict[str, dict[str, Any]] = {}
 EVENT_OFFSETS: dict[str, int] = {}
 
 
+def _job_org_id(job: dict[str, Any]) -> str:
+    return normalize_org_id(job.get("org_id"))
+
+
+def _get_job_for_org(job_id: str, user: AuthContext) -> dict[str, Any]:
+    """Return a job only when it belongs to the caller's organization.
+
+    Cross-tenant job IDs intentionally return 404 so tenants cannot probe for
+    the existence of other organizations' research runs.
+    """
+    job = JOBS.get(job_id)
+    if job is None or _job_org_id(job) != user.org_id:
+        raise HTTPException(404, "Research job not found")
+    return job
+
+
 def _start_job_task(job_id: str, coro) -> asyncio.Task:
     task = asyncio.create_task(coro)
     JOB_TASKS[job_id] = task
@@ -56,6 +92,12 @@ def _start_job_task(job_id: str, coro) -> asyncio.Task:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Idempotently apply Phase 6 tenant/RLS/audit schema migrations. Failure
+    # degrades cleanly to in-memory governance fallbacks.
+    try:
+        ensure_org_schema()
+    except Exception:
+        pass
     # Warm the local SentenceTransformer in the background so the first
     # PDF-aware run doesn't pay the ~17s cold-start model load.
     threading.Thread(
@@ -211,14 +253,93 @@ async def get_languages():
     return {"count": len(languages), "languages": languages}
 
 
+@app.get("/api/auth/me")
+async def get_auth_me(user: AuthContext = Depends(get_current_user)):
+    """Return the verified caller's tenant identity and RBAC role."""
+    return {
+        "user_id": user.user_id,
+        "org_id": user.org_id,
+        "org_role": user.role,
+        "is_admin": user.is_admin,
+        "is_analyst": user.is_analyst,
+        "is_viewer": user.is_viewer,
+    }
+
+
+@app.get("/api/org/settings")
+async def get_organization_settings(user: AuthContext = Depends(require_viewer)):
+    """Tenant governance settings (viewer+ readable, scoped to caller's org)."""
+    return get_org_settings(user.org_id)
+
+
+@app.put("/api/org/settings")
+async def put_organization_settings(
+    payload: OrgSettingsUpdate,
+    user: AuthContext = Depends(require_admin),
+):
+    """Update organization verification/branding policies (org:admin only)."""
+    raw_updates = payload.model_dump(exclude_unset=True)
+    # Branding text fields are nullable; every other column is NOT NULL.
+    cleaned = {
+        key: value
+        for key, value in raw_updates.items()
+        if value is not None or key in {"brand_name", "logo_url"}
+    }
+    updated = update_org_settings(
+        user.org_id,
+        cleaned,
+        actor_user_id=user.user_id,
+        actor_role=user.role,
+    )
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "settings.updated",
+        resource_id=user.org_id,
+        metadata={
+            "changed_fields": sorted(cleaned.keys()),
+            "changes": cleaned,
+        },
+    )
+    return updated
+
+
+@app.get("/api/org/audit-logs")
+async def get_organization_audit_logs(
+    user: AuthContext = Depends(require_viewer),
+    limit: int = Query(default=100, ge=1, le=500),
+    action: str | None = Query(default=None, max_length=120),
+):
+    """Immutable tenant audit trail (viewer+ readable, newest first)."""
+    logs = list_audit_logs(user.org_id, limit=limit, action=action)
+    return {"org_id": user.org_id, "count": len(logs), "logs": logs}
+
+
 @app.post("/api/research")
-async def create_research(payload: ResearchCreate):
+async def create_research(
+    payload: ResearchCreate,
+    user: AuthContext = Depends(require_analyst),
+):
     target_language = normalize_language_code(payload.target_language or DEFAULT_LANGUAGE)
     if target_language is None:
         raise HTTPException(400, f"Unsupported target_language: {payload.target_language}")
+    document_ids = [str(doc_id) for doc_id in payload.document_ids]
+    # Prevent attaching another tenant's uploaded PDFs to this run.
+    for doc_id in document_ids:
+        meta = DOCUMENT_META.get(doc_id)
+        if meta is not None and normalize_org_id(meta.get("org_id")) != user.org_id:
+            raise HTTPException(404, "Document not found")
+    org_settings = get_org_settings(user.org_id)
+    min_sources_per_claim = int(org_settings.get("min_sources_per_claim", 1) or 1)
+    discrepancy_threshold_inr = float(
+        org_settings.get("discrepancy_threshold_inr", 1000000.0) or 0.0
+    )
     job_id = str(uuid4())
     JOBS[job_id] = {
         "id": job_id,
+        "org_id": user.org_id,
+        "created_by": user.user_id,
         "question": payload.question,
         "scope": payload.scope,
         "target_language": target_language,
@@ -231,20 +352,42 @@ async def create_research(payload: ResearchCreate):
         "original_executive_summary": None,
         "claims": [],
         "sources": [],
-        "document_ids": [str(doc_id) for doc_id in payload.document_ids],
+        "document_ids": document_ids,
         "verification_hash": None,
         "verified_at": None,
         "translations": {},
+        "policy": {
+            "min_sources_per_claim": min_sources_per_claim,
+            "discrepancy_threshold_inr": discrepancy_threshold_inr,
+        },
     }
     EVENT_OFFSETS[job_id] = 0
     event_broker.init_job(job_id)
     initial = {
         "research_id": job_id,
+        "org_id": user.org_id,
         "question": payload.question,
         "scope": payload.scope,
         "target_language": target_language,
-        "document_ids": payload.document_ids,
+        "document_ids": document_ids,
+        "min_sources_per_claim": min_sources_per_claim,
+        "discrepancy_threshold_inr": discrepancy_threshold_inr,
     }
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "job.created",
+        resource_id=job_id,
+        metadata={
+            "question": payload.question,
+            "scope": payload.scope,
+            "target_language": target_language,
+            "document_count": len(document_ids),
+            "min_sources_per_claim": min_sources_per_claim,
+            "discrepancy_threshold_inr": discrepancy_threshold_inr,
+        },
+    )
     _start_job_task(job_id, run_graph(job_id, initial=initial))
     return {
         "research_id": job_id,
@@ -255,26 +398,60 @@ async def create_research(payload: ResearchCreate):
 
 @app.get("/api/research/{job_id}")
 @app.get("/api/jobs/{job_id}")
-async def get_research(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    return JOBS[job_id]
+async def get_research(
+    job_id: str,
+    user: AuthContext = Depends(require_viewer),
+):
+    return _get_job_for_org(job_id, user)
 
 
 @app.post("/api/research/{job_id}/approve")
-async def approve_plan(job_id: str, payload: PlanApproval):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    if JOBS[job_id]["status"] != "awaiting_approval":
+async def approve_plan(
+    job_id: str,
+    payload: PlanApproval,
+    user: AuthContext = Depends(require_analyst),
+):
+    job = _get_job_for_org(job_id, user)
+    org_settings = get_org_settings(user.org_id)
+    if org_settings.get("require_admin_plan_approval") and not user.is_admin:
+        raise HTTPException(
+            403,
+            "Organization policy requires an org:admin to approve research plans",
+        )
+    if job["status"] != "awaiting_approval":
         raise HTTPException(409, "Job is not waiting for plan approval")
     if not payload.approved:
-        JOBS[job_id]["status"] = "cancelled"
+        job["status"] = "cancelled"
+        record_audit_log(
+            user.org_id,
+            user.user_id,
+            user.role,
+            "plan.rejected",
+            resource_id=job_id,
+            metadata={"question": job.get("question"), "scope": job.get("scope")},
+        )
         await event_broker.publish(
             job_id,
             {"type": "status", "status": "cancelled", "message": "User rejected the plan"},
         )
         return {"status": "cancelled"}
-    JOBS[job_id]["status"] = "running"
+    job["status"] = "running"
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "plan.approved",
+        resource_id=job_id,
+        metadata={
+            "question": job.get("question"),
+            "scope": job.get("scope"),
+            "sub_questions": list(payload.sub_questions),
+            "constraints": list(payload.constraints),
+            "require_admin_plan_approval": bool(
+                org_settings.get("require_admin_plan_approval")
+            ),
+        },
+    )
     _start_job_task(
         job_id,
         run_graph(
@@ -293,13 +470,22 @@ async def approve_plan(job_id: str, payload: PlanApproval):
 
 @app.post("/api/jobs/{job_id}/share")
 @app.post("/api/research/{job_id}/share")
-async def share_job(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    job = JOBS[job_id]
+async def share_job(
+    job_id: str,
+    user: AuthContext = Depends(require_analyst),
+):
+    job = _get_job_for_org(job_id, user)
     share_path = f"/?job={job_id}"
     share_url = f"{settings.frontend_origin.rstrip('/')}{share_path}"
     job["shared"] = True
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "job.shared",
+        resource_id=job_id,
+        metadata={"share_path": share_path},
+    )
     return {
         "job_id": job_id,
         "status": job["status"],
@@ -310,11 +496,44 @@ async def share_job(job_id: str):
     }
 
 
+@app.delete("/api/jobs/{job_id}/share")
+@app.delete("/api/research/{job_id}/share")
+async def revoke_job_share(
+    job_id: str,
+    user: AuthContext = Depends(require_admin),
+):
+    job = _get_job_for_org(job_id, user)
+    job["shared"] = False
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "job.share_revoked",
+        resource_id=job_id,
+        metadata={"job_status": job.get("status")},
+    )
+    return {"job_id": job_id, "status": job["status"], "shared": False}
+
+
 @app.delete("/api/jobs/{job_id}")
 @app.delete("/api/research/{job_id}")
-async def delete_job(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
+async def delete_job(
+    job_id: str,
+    user: AuthContext = Depends(require_admin),
+):
+    job = _get_job_for_org(job_id, user)
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "job.deleted",
+        resource_id=job_id,
+        metadata={
+            "question": job.get("question"),
+            "scope": job.get("scope"),
+            "job_status": job.get("status"),
+        },
+    )
     task = JOB_TASKS.pop(job_id, None)
     if task is not None and not task.done():
         task.cancel()
@@ -338,10 +557,12 @@ def _ensure_original_snapshot(job: dict[str, Any]) -> None:
 
 @app.post("/api/jobs/{job_id}/translate")
 @app.post("/api/research/{job_id}/translate")
-async def translate_report(job_id: str, payload: TranslationRequest):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    job = JOBS[job_id]
+async def translate_report(
+    job_id: str,
+    payload: TranslationRequest,
+    user: AuthContext = Depends(require_analyst),
+):
+    job = _get_job_for_org(job_id, user)
     if job["status"] != "completed":
         raise HTTPException(409, "Report translation is available only for completed jobs")
     target_language = normalize_language_code(payload.target_language)
@@ -375,16 +596,25 @@ async def translate_report(job_id: str, payload: TranslationRequest):
 
 @app.post("/api/research/{job_id}/cancel")
 @app.post("/api/jobs/{job_id}/cancel")
-async def cancel_research(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    job = JOBS[job_id]
+async def cancel_research(
+    job_id: str,
+    user: AuthContext = Depends(require_analyst),
+):
+    job = _get_job_for_org(job_id, user)
     if job["status"] in TERMINAL_STATUSES:
         return {"status": job["status"], "job_id": job_id}
     job["status"] = "cancelled"
     task = JOB_TASKS.pop(job_id, None)
     if task is not None and not task.done():
         task.cancel()
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "job.cancelled",
+        resource_id=job_id,
+        metadata={"question": job.get("question")},
+    )
     await event_broker.publish(
         job_id,
         {"type": "status", "status": "cancelled", "message": "Run cancelled by user"},
@@ -394,9 +624,11 @@ async def cancel_research(job_id: str):
 
 @app.get("/api/research/{job_id}/events")
 @app.get("/api/jobs/{job_id}/events")
-async def stream_events(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
+async def stream_events(
+    job_id: str,
+    user: AuthContext = Depends(require_viewer),
+):
+    _get_job_for_org(job_id, user)
     return StreamingResponse(
         event_broker.stream(job_id, lambda jid: JOBS.get(jid, {}).get("status", "cancelled")),
         media_type="text/event-stream",
@@ -409,10 +641,9 @@ async def stream_events(job_id: str):
 async def export_report(
     job_id: str,
     format: Literal["md", "json", "pdf"] = Query(default="md"),
+    user: AuthContext = Depends(require_viewer),
 ):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
-    job = JOBS[job_id]
+    job = _get_job_for_org(job_id, user)
     if job["status"] != "completed":
         raise HTTPException(409, "Report export is available only for completed jobs")
 
@@ -439,7 +670,10 @@ async def export_report(
 
 
 @app.post("/api/documents")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(
+    file: UploadFile = File(...),
+    user: AuthContext = Depends(require_analyst),
+):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are supported in this starter")
     upload_dir = Path(settings.upload_dir)
@@ -459,8 +693,22 @@ async def upload_document(file: UploadFile = File(...)):
         "filename": file.filename,
         "path": str(destination),
         "size_bytes": size,
+        "org_id": user.org_id,
+        "uploaded_by": user.user_id,
     }
     chunks = DOCUMENT_STORE[doc_id]
+    record_audit_log(
+        user.org_id,
+        user.user_id,
+        user.role,
+        "document.uploaded",
+        resource_id=doc_id,
+        metadata={
+            "filename": file.filename,
+            "size_bytes": size,
+            "chunks_extracted": len(chunks),
+        },
+    )
     return {
         "document_id": doc_id,
         "filename": file.filename,
@@ -471,33 +719,43 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 def _resolve_document_for_job(
-    job_id: str, filename: str
+    job_id: str, filename: str, org_id: str | None = None
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve a citation filename to an uploaded document (prefer job attachments)."""
+    """Resolve a citation filename to an uploaded document (prefer job attachments).
+
+    Only documents owned by ``org_id`` are eligible, preventing cross-tenant
+    page-proof access even when filenames collide.
+    """
     job = JOBS.get(job_id, {})
+    tenant = normalize_org_id(org_id if org_id is not None else job.get("org_id"))
     wanted = filename.strip()
+
+    def _owned(meta: dict[str, Any] | None) -> bool:
+        return meta is not None and normalize_org_id(meta.get("org_id")) == tenant
+
     ordered_ids: list[str] = [str(doc_id) for doc_id in (job.get("document_ids") or [])]
     for source in job.get("sources") or []:
         title = str(source.get("title") or "")
         if source.get("source_type") == "pdf" and title == wanted:
             for doc_id, meta in DOCUMENT_META.items():
-                if meta.get("filename") == title and doc_id not in ordered_ids:
+                if _owned(meta) and meta.get("filename") == title and doc_id not in ordered_ids:
                     ordered_ids.append(doc_id)
-    for doc_id in DOCUMENT_META:
-        if doc_id not in ordered_ids:
+    for doc_id, meta in DOCUMENT_META.items():
+        if _owned(meta) and doc_id not in ordered_ids:
             ordered_ids.append(doc_id)
 
     for doc_id in ordered_ids:
         meta = DOCUMENT_META.get(doc_id)
-        if meta and meta.get("filename") == wanted:
+        if _owned(meta) and meta.get("filename") == wanted:
             return doc_id, meta
     for doc_id in ordered_ids:
         meta = DOCUMENT_META.get(doc_id)
-        if meta and str(meta.get("filename", "")).casefold() == wanted.casefold():
+        if _owned(meta) and str(meta.get("filename", "")).casefold() == wanted.casefold():
             return doc_id, meta
     for doc_id, chunks in DOCUMENT_STORE.items():
-        if chunks and chunks[0].get("title") == wanted:
-            return doc_id, DOCUMENT_META.get(doc_id)
+        meta = DOCUMENT_META.get(doc_id)
+        if _owned(meta) and chunks and chunks[0].get("title") == wanted:
+            return doc_id, meta
     return None, None
 
 
@@ -526,14 +784,14 @@ async def get_document_page_proof(
     filename: str,
     page_number: int,
     source_id: str | None = Query(default=None),
+    user: AuthContext = Depends(require_viewer),
 ):
     """Render a PDF page as PNG with bbox metadata for visual citation proof."""
-    if job_id not in JOBS:
-        raise HTTPException(404, "Research job not found")
+    _get_job_for_org(job_id, user)
     if page_number < 1:
         raise HTTPException(400, "page_number must be >= 1")
 
-    doc_id, meta = _resolve_document_for_job(job_id, filename)
+    doc_id, meta = _resolve_document_for_job(job_id, filename, org_id=user.org_id)
     if not doc_id or not meta or not Path(str(meta.get("path", ""))).exists():
         raise HTTPException(404, "Document page not found")
 
